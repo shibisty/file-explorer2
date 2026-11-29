@@ -1,5 +1,9 @@
 #include "addressbar.h"
 
+#include "i18n.h"
+#include "iconcache.h"
+#include "vfsmanager.h"
+
 #include <QAbstractItemView>
 #include <QCompleter>
 #include <QDir>
@@ -18,7 +22,10 @@
 #include <QToolButton>
 
 namespace {
-const QString kThisPc = QStringLiteral("Этот компьютер");
+QString thisPc()
+{
+    return L("Этот компьютер");
+}
 }
 
 AddressBar::AddressBar(QWidget *parent)
@@ -67,7 +74,7 @@ AddressBar::AddressBar(QWidget *parent)
 QString AddressBar::displayName(const QString &path)
 {
     if (path.isEmpty())
-        return kThisPc;
+        return thisPc();
     QFileInfo fi(path);
     if (fi.isRoot()) {
 #ifdef Q_OS_WIN
@@ -75,7 +82,7 @@ QString AddressBar::displayName(const QString &path)
         QStorageInfo si(path);
         QString label = si.isValid() ? si.name() : QString();
         if (label.isEmpty())
-            label = QStringLiteral("Локальный диск");
+            label = L("Локальный диск");
         return QStringLiteral("%1 (%2)").arg(label, drive);
 #else
         return QStringLiteral("/");
@@ -91,8 +98,22 @@ void AddressBar::setPath(const QString &path, const QString &suffixLabel)
     m_suffix = suffixLabel;
     m_crumbs.clear();
 
+    const VLocation loc = parseLocation(path);
+    if (loc.kind == VLocation::Remote) {
+        m_crumbs << Crumb{loc.root + QStringLiteral("/"), VfsManager::instance()->rootTitle(loc), IconCache::iconForScheme(loc.scheme)};
+        QString acc = loc.root;
+        for (const QString &part : loc.inner.split(u'/', Qt::SkipEmptyParts)) {
+            acc += u'/' + part;
+            m_crumbs << Crumb{acc, part, QIcon()};
+        }
+        rebuild();
+        m_edit->setText(VfsManager::instance()->displayPath(path).isEmpty() ? path : loc.scheme + QStringLiteral("://") + VfsManager::instance()->displayPath(path));
+        if (m_stack->currentIndex() == 1 && !m_edit->hasFocus())
+            m_stack->setCurrentIndex(0);
+        return;
+    }
 #ifdef Q_OS_WIN
-    m_crumbs << Crumb{QString(), kThisPc};
+    m_crumbs << Crumb{QString(), thisPc(), QIcon()};
 #endif
     if (!path.isEmpty()) {
         QString p = QDir::fromNativeSeparators(path);
@@ -103,26 +124,28 @@ void AddressBar::setPath(const QString &path, const QString &suffixLabel)
             const int b = a < 0 ? -1 : p.indexOf(u'/', a + 1);
             root = b < 0 ? p : p.left(b);
             rest = b < 0 ? QString() : p.mid(b + 1);
-            m_crumbs << Crumb{root, QDir::toNativeSeparators(root)};
+            m_crumbs << Crumb{root, QDir::toNativeSeparators(root), QIcon()};
         } else if (p.size() >= 2 && p[1] == u':') {
             root = p.left(2) + u'/';
             rest = p.mid(3);
-            m_crumbs << Crumb{root, displayName(root)};
+            m_crumbs << Crumb{root, displayName(root), QIcon()};
         } else {
             root = QStringLiteral("/");
             rest = p.mid(1);
-            m_crumbs << Crumb{root, QStringLiteral("/")};
+            m_crumbs << Crumb{root, QStringLiteral("/"), QIcon()};
         }
         QString acc = root;
         for (const QString &part : rest.split(u'/', Qt::SkipEmptyParts)) {
             if (!acc.endsWith(u'/'))
                 acc += u'/';
             acc += part;
-            m_crumbs << Crumb{acc, part};
+            // Архив отмечаем его значком: дальше идут папки внутри архива
+            const bool archive = loc.kind == VLocation::Archive && acc == loc.root;
+            m_crumbs << Crumb{acc, part, archive ? IconCache::archiveIcon() : QIcon()};
         }
     }
     rebuild();
-    m_edit->setText(path.isEmpty() ? kThisPc : QDir::toNativeSeparators(path));
+    m_edit->setText(path.isEmpty() ? thisPc() : QDir::toNativeSeparators(path));
     if (m_stack->currentIndex() == 1 && !m_edit->hasFocus())
         m_stack->setCurrentIndex(0);
 }
@@ -145,7 +168,12 @@ void AddressBar::rebuild()
         auto *btn = new QToolButton(m_crumbArea);
         btn->setAutoRaise(true);
         btn->setText(c.label);
-        btn->setToolTip(c.path.isEmpty() ? kThisPc : QDir::toNativeSeparators(c.path));
+        if (!c.icon.isNull()) {
+            btn->setIcon(c.icon);
+            btn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            btn->setToolTip(L("Архив: %1").arg(QDir::toNativeSeparators(c.path)));
+        }
+        btn->setToolTip(c.path.isEmpty() ? thisPc() : c.path.contains(QStringLiteral("://")) ? VfsManager::instance()->displayPath(c.path) : QDir::toNativeSeparators(c.path));
         btn->setFocusPolicy(Qt::NoFocus);
         connect(btn, &QToolButton::clicked, this, [this, c] { emit pathRequested(c.path); });
 
@@ -153,7 +181,7 @@ void AddressBar::rebuild()
         sep->setAutoRaise(true);
         sep->setText(QStringLiteral("›"));
         sep->setFocusPolicy(Qt::NoFocus);
-        sep->setToolTip(QStringLiteral("Вложенные папки"));
+        sep->setToolTip(L("Вложенные папки"));
         connect(sep, &QToolButton::clicked, this, [this, sep, c] { showSubdirMenu(sep, c.path); });
 
         m_crumbLayout->addWidget(btn);
@@ -202,6 +230,25 @@ void AddressBar::relayout()
 void AddressBar::showSubdirMenu(QToolButton *button, const QString &path)
 {
     QMenu menu;
+    const VLocation loc = parseLocation(path);
+    if (loc.isVirtual()) {
+        QVector<VEntry> entries;
+        VfsSession *s = VfsManager::instance()->existing(loc.root);
+        if (s && s->cached(loc.inner, &entries)) {
+            for (const VEntry &e : std::as_const(entries)) {
+                if (!e.isDir)
+                    continue;
+                VLocation child = loc;
+                child.inner = vJoin(loc.inner, e.name);
+                const QString p = child.full();
+                menu.addAction(style()->standardIcon(QStyle::SP_DirIcon), e.name, this, [this, p] { emit pathRequested(p); });
+            }
+        }
+        if (menu.isEmpty())
+            menu.addAction(L("(нет вложенных папок)"))->setEnabled(false);
+        menu.exec(button->mapToGlobal(QPoint(0, button->height())));
+        return;
+    }
     QFileInfoList dirs;
     if (path.isEmpty())
         dirs = QDir::drives();
@@ -219,13 +266,17 @@ void AddressBar::showSubdirMenu(QToolButton *button, const QString &path)
         }
     }
     if (menu.isEmpty())
-        menu.addAction(QStringLiteral("(нет вложенных папок)"))->setEnabled(false);
+        menu.addAction(L("(нет вложенных папок)"))->setEnabled(false);
     menu.exec(button->mapToGlobal(QPoint(0, button->height())));
 }
 
 void AddressBar::startEditing()
 {
-    m_edit->setText(m_path.isEmpty() ? QString() : QDir::toNativeSeparators(m_path));
+    const VLocation loc = parseLocation(m_path);
+    if (loc.kind == VLocation::Remote)
+        m_edit->setText(loc.scheme + QStringLiteral("://") + VfsManager::instance()->displayPath(m_path));
+    else
+        m_edit->setText(m_path.isEmpty() ? QString() : QDir::toNativeSeparators(m_path));
     m_stack->setCurrentIndex(1);
     m_edit->setFocus();
     m_edit->selectAll();
@@ -236,7 +287,7 @@ void AddressBar::finishEditing(bool accept)
     const QString text = m_edit->text().trimmed();
     m_stack->setCurrentIndex(0);
     if (accept)
-        emit pathRequested(text == kThisPc ? QString() : text);
+        emit pathRequested(text == thisPc() ? QString() : text);
 }
 
 void AddressBar::resizeEvent(QResizeEvent *e)

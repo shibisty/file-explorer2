@@ -1,5 +1,8 @@
 #include "searchmodel.h"
 
+#include "i18n.h"
+#include "iconcache.h"
+
 #include <QCollator>
 #include <QDateTime>
 #include <QDir>
@@ -16,8 +19,8 @@ QString formatSizeKB(qint64 bytes)
 {
     // Как в Проводнике: размер в КБ с округлением вверх.
     if (bytes <= 0)
-        return QStringLiteral("0 КБ");
-    return QLocale::system().toString((bytes + 1023) / 1024) + QStringLiteral(" КБ");
+        return L("0 КБ");
+    return QLocale::system().toString((bytes + 1023) / 1024) + u' ' + L("КБ");
 }
 
 namespace {
@@ -69,6 +72,12 @@ void SearchModel::startSearch(const QStringList &roots, const SearchQuery &query
 
 void SearchModel::stop()
 {
+    if (m_external) {
+        if (m_externalRunning && m_externalStop)
+            m_externalStop();
+        finishExternal(true);
+        return;
+    }
     if (!m_engine.isRunning())
         return;
     m_engine.cancel();
@@ -79,6 +88,11 @@ void SearchModel::stop()
 
 void SearchModel::clear()
 {
+    if (m_external && m_externalRunning && m_externalStop)
+        m_externalStop();
+    m_external = false;
+    m_externalRunning = false;
+    m_externalStop = nullptr;
     m_engine.cancel();
     m_pullTimer.stop();
     m_engine.takeHits();
@@ -86,6 +100,43 @@ void SearchModel::clear()
     m_hits.clear();
     m_hits.squeeze();
     endResetModel();
+}
+
+void SearchModel::startExternal(const std::function<void()> &onStop)
+{
+    clear();
+    m_external = true;
+    m_externalRunning = true;
+    m_externalStop = onStop;
+    m_extScanned = m_extDirs = 0;
+}
+
+void SearchModel::addHits(const QVector<SearchHit> &hits)
+{
+    if (!m_external || hits.isEmpty())
+        return;
+    const int first = m_hits.size();
+    beginInsertRows({}, first, first + hits.size() - 1);
+    m_hits += hits;
+    endInsertRows();
+    emit progress();
+}
+
+void SearchModel::setExternalProgress(qint64 scanned, qint64 dirs)
+{
+    m_extScanned = scanned;
+    m_extDirs = dirs;
+    emit progress();
+}
+
+void SearchModel::finishExternal(bool cancelled)
+{
+    if (!m_external || !m_externalRunning)
+        return;
+    m_externalRunning = false;
+    if (m_sortColumn >= 0)
+        sort(m_sortColumn, m_sortOrder);
+    emit searchFinished(cancelled, 0);
 }
 
 void SearchModel::pull()
@@ -117,6 +168,18 @@ void SearchModel::removeMissing(const QStringList &paths)
     }
 }
 
+void SearchModel::removePaths(const QStringList &paths)
+{
+    QSet<QString> set(paths.begin(), paths.end());
+    for (int i = m_hits.size() - 1; i >= 0; --i) {
+        if (set.contains(filePath(i))) {
+            beginRemoveRows({}, i, i);
+            m_hits.removeAt(i);
+            endRemoveRows();
+        }
+    }
+}
+
 int SearchModel::rowCount(const QModelIndex &parent) const
 {
     return parent.isValid() ? 0 : m_hits.size();
@@ -129,38 +192,23 @@ int SearchModel::columnCount(const QModelIndex &parent) const
 
 QIcon SearchModel::iconFor(const SearchHit &h) const
 {
-    const QString key = extKey(h);
-    if (h.isDir) {
-        auto it = m_extIcons.find(key);
-        if (it == m_extIcons.end())
-            it = m_extIcons.insert(key, m_iconProvider.icon(QFileIconProvider::Folder));
-        return *it;
-    }
-    if (hasOwnIcon(key)) {
+    // Ярлыки, программы и т.п. — со своим значком (только для настоящих файлов на диске)
+    if (!h.isDir && hasOwnIcon(extKey(h)) && !h.dir.contains(QStringLiteral("://"))) {
         const QString path = h.fullPath();
         if (QIcon *ic = m_fileIcons.object(path))
             return *ic;
-        QIcon ic = m_iconProvider.icon(QFileInfo(path));
-        m_fileIcons.insert(path, new QIcon(ic));
-        return ic;
+        if (QFileInfo::exists(path)) {
+            QIcon ic = m_iconProvider.icon(QFileInfo(path));
+            m_fileIcons.insert(path, new QIcon(ic));
+            return ic;
+        }
     }
-    auto it = m_extIcons.find(key);
-    if (it == m_extIcons.end())
-        it = m_extIcons.insert(key, m_iconProvider.icon(QFileInfo(h.fullPath())));
-    return *it;
+    return IconCache::icon(h.name, h.isDir);
 }
 
 QString SearchModel::typeFor(const SearchHit &h) const
 {
-    const QString key = extKey(h);
-    auto it = m_extTypes.find(key);
-    if (it == m_extTypes.end()) {
-        QString t = m_iconProvider.type(QFileInfo(h.fullPath()));
-        if (h.isDir && (t.isEmpty() || t == u"Folder"))
-            t = QStringLiteral("Папка с файлами");
-        it = m_extTypes.insert(key, t);
-    }
-    return *it;
+    return IconCache::type(h.name, h.isDir);
 }
 
 QVariant SearchModel::data(const QModelIndex &index, int role) const
@@ -172,7 +220,10 @@ QVariant SearchModel::data(const QModelIndex &index, int role) const
     case Qt::DisplayRole:
         switch (index.column()) {
         case Name: return h.name;
-        case Folder: return h.dir;
+        case Folder:
+            if (h.dir.contains(QStringLiteral("://")))
+                return m_displayDir ? m_displayDir(h.dir) : h.dir;
+            return QDir::toNativeSeparators(h.dir);
         case Modified: return QLocale::system().toString(QDateTime::fromMSecsSinceEpoch(h.mtime), QLocale::ShortFormat);
         case Type: return typeFor(h);
         case Size: return h.isDir ? QString() : formatSizeKB(h.size);
@@ -187,6 +238,8 @@ QVariant SearchModel::data(const QModelIndex &index, int role) const
             return iconFor(h);
         break;
     case Qt::ToolTipRole:
+        if (h.dir.contains(QStringLiteral("://")))
+            return m_displayDir ? m_displayDir(h.dir) + u'/' + h.name : h.dir + u'/' + h.name;
         return QDir::toNativeSeparators(h.fullPath());
     case Qt::TextAlignmentRole:
         if (index.column() == Size)
@@ -220,11 +273,11 @@ QVariant SearchModel::headerData(int section, Qt::Orientation o, int role) const
         return {};
     if (role == Qt::DisplayRole) {
         switch (section) {
-        case Name: return QStringLiteral("Имя");
-        case Folder: return QStringLiteral("Папка");
-        case Modified: return QStringLiteral("Дата изменения");
-        case Type: return QStringLiteral("Тип");
-        case Size: return QStringLiteral("Размер");
+        case Name: return L("Имя");
+        case Folder: return L("Папка");
+        case Modified: return L("Дата изменения");
+        case Type: return L("Тип");
+        case Size: return L("Размер");
         }
     }
     if (role == Qt::TextAlignmentRole && section == Size)

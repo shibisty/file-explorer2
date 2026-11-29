@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -23,6 +24,13 @@ struct SearchHit
 
     QString fullPath() const;
 };
+
+// Чтение списка файлов архива во время поиска (задаётся программой; в консольном тесте не задан).
+// Вызывается для каждого файла; возвращает false сразу, если это не архив.
+using ArchiveLister = std::function<bool(const QString &archivePath,
+                                         const std::function<void(const QString &innerDir, const QString &name, bool isDir,
+                                                                  qint64 size, qint64 mtime)> &emit)>;
+void setArchiveLister(const ArchiveLister &lister);
 
 // Многопоточный обход дерева папок. На Windows — FindFirstFileExW с FindExInfoBasic
 // и FIND_FIRST_EX_LARGE_FETCH: размер и дата приходят вместе с именем, без лишних

@@ -22,6 +22,32 @@
 #  include <unistd.h>
 #endif
 
+namespace {
+ArchiveLister g_archiveLister;
+
+// Быстрая проверка расширения без выделения памяти (список совпадает с isArchiveFileName в vfs.cpp)
+bool looksLikeArchive(QStringView name)
+{
+    const qsizetype dot = name.lastIndexOf(u'.');
+    if (dot <= 0)
+        return false;
+    const QStringView ext = name.mid(dot + 1);
+    static const char16_t *const exts[] = {u"zip", u"7z", u"rar", u"tar", u"gz", u"tgz", u"bz2", u"tbz", u"tbz2", u"xz",
+                                           u"txz", u"zst", u"cab", u"iso", u"jar", u"war", u"apk", u"nupkg", u"vsix", u"whl",
+                                           u"arj", u"lzh", u"cpio", u"rpm", u"deb", u"wim", u"xpi", u"lz", u"lzma"};
+    for (const char16_t *e : exts) {
+        if (ext.compare(QStringView(e), Qt::CaseInsensitive) == 0)
+            return true;
+    }
+    return false;
+}
+}
+
+void setArchiveLister(const ArchiveLister &lister)
+{
+    g_archiveLister = lister;
+}
+
 QString SearchHit::fullPath() const
 {
     if (dir.endsWith(QDir::separator()) || dir.endsWith(u'/'))
@@ -203,6 +229,8 @@ void SearchEngine::scanDir(const QString &dir, const SearchQuery &q, std::vector
 {
     m_dirs.fetch_add(1, std::memory_order_relaxed);
     qint64 scanned = 0;
+    std::vector<QString> archives; // файлы, внутри которых тоже ищем
+    const bool lookInArchives = m_opt.searchArchives && bool(g_archiveLister);
 
     const auto addHit = [&](QStringView name, bool isDir, qint64 size, qint64 mtime) {
         SearchHit h;
@@ -239,6 +267,8 @@ void SearchEngine::scanDir(const QString &dir, const SearchQuery &q, std::vector
         const qint64 mtime = fileTimeToMSecs(fd.ftLastWriteTime);
         if (q.matches(name, isDir, size, mtime))
             addHit(name, isDir, isDir ? 0 : size, mtime);
+        if (!isDir && lookInArchives && looksLikeArchive(name))
+            archives.push_back(joinPath(dir, name));
         // Точки повторной обработки (junction, symlink) не обходим — иначе возможны петли.
         if (isDir && m_opt.recursive && !(a & FILE_ATTRIBUTE_REPARSE_POINT))
             subdirs.push_back(joinPath(dir, name));
@@ -289,6 +319,8 @@ void SearchEngine::scanDir(const QString &dir, const SearchQuery &q, std::vector
             }
             addHit(name, isDir, isDir ? 0 : size, mtime);
         }
+        if (!isDir && lookInArchives && looksLikeArchive(name))
+            archives.push_back(joinPath(dir, name));
         if (isDir && !isLink && m_opt.recursive)
             subdirs.push_back(joinPath(dir, name));
         if ((scanned & 1023) == 0 && m_cancel.load(std::memory_order_relaxed))
@@ -296,5 +328,26 @@ void SearchEngine::scanDir(const QString &dir, const SearchQuery &q, std::vector
     }
     ::closedir(d);
 #endif
+    // Содержимое архивов — как обычные папки (адрес: путь_к_архиву\\папка\\файл)
+    for (const QString &arc : archives) {
+        if (m_cancel.load(std::memory_order_relaxed))
+            break;
+        g_archiveLister(arc, [&](const QString &innerDir, const QString &name, bool isDir, qint64 size, qint64 mtime) {
+            ++scanned;
+            if (!q.matches(name, isDir, size, mtime))
+                return;
+            SearchHit h;
+            h.dir = innerDir == QStringLiteral("/") ? arc : arc + QDir::toNativeSeparators(innerDir);
+            h.name = name;
+            h.size = size;
+            h.mtime = mtime;
+            h.isDir = isDir;
+            local.push_back(std::move(h));
+            if (m_hits.fetch_add(1, std::memory_order_relaxed) + 1 >= m_maxHits) {
+                m_limitReached = true;
+                m_cancel = true;
+            }
+        });
+    }
     m_scanned.fetch_add(scanned, std::memory_order_relaxed);
 }

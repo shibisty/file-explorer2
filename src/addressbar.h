@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QIcon>
 #include <QStringList>
 #include <QWidget>
 
@@ -34,6 +35,7 @@ private:
     {
         QString path;
         QString label;
+        QIcon icon;
     };
     void rebuild();
     void relayout();

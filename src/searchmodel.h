@@ -9,6 +9,8 @@
 #include <QIcon>
 #include <QTimer>
 
+#include <functional>
+
 // Результаты поиска: строки добавляются по мере нахождения.
 class SearchModel : public QAbstractTableModel
 {
@@ -21,15 +23,23 @@ public:
     void startSearch(const QStringList &roots, const SearchQuery &query, const SearchOptions &options);
     void stop();
     void clear();
-    bool isRunning() const { return m_engine.isRunning(); }
-    qint64 scannedEntries() const { return m_engine.scannedEntries(); }
-    qint64 scannedDirs() const { return m_engine.scannedDirs(); }
-    bool limitReached() const { return m_engine.limitReached(); }
+    bool isRunning() const { return m_external ? m_externalRunning : m_engine.isRunning(); }
+    qint64 scannedEntries() const { return m_external ? m_extScanned : m_engine.scannedEntries(); }
+    qint64 scannedDirs() const { return m_external ? m_extDirs : m_engine.scannedDirs(); }
+    bool limitReached() const { return !m_external && m_engine.limitReached(); }
+
+    // Поиск в архиве или на сервере: результаты приходят снаружи
+    void startExternal(const std::function<void()> &onStop);
+    void addHits(const QVector<SearchHit> &hits);
+    void setExternalProgress(qint64 scanned, qint64 dirs);
+    void finishExternal(bool cancelled);
 
     QString filePath(int row) const; // с прямыми слэшами, как принято в Qt
     bool isDir(int row) const { return m_hits.at(row).isDir; }
     qint64 fileSize(int row) const { return m_hits.at(row).size; }
     void removeMissing(const QStringList &paths); // убрать строки удалённых/перемещённых файлов
+    void removePaths(const QStringList &paths);   // убрать строки (для удалённых с сервера)
+    void setDisplayDir(const std::function<QString(const QString &)> &f) { m_displayDir = f; }
 
     int rowCount(const QModelIndex &parent = {}) const override;
     int columnCount(const QModelIndex &parent = {}) const override;
@@ -52,14 +62,17 @@ private:
     QString typeFor(const SearchHit &h) const;
 
     SearchEngine m_engine;
+    std::function<QString(const QString &)> m_displayDir;
+    bool m_external = false;
+    bool m_externalRunning = false;
+    qint64 m_extScanned = 0, m_extDirs = 0;
+    std::function<void()> m_externalStop;
     QVector<SearchHit> m_hits;
     QTimer m_pullTimer;
     int m_sortColumn = -1;
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
 
     QFileIconProvider m_iconProvider;
-    mutable QHash<QString, QIcon> m_extIcons;
-    mutable QHash<QString, QString> m_extTypes;
     mutable QCache<QString, QIcon> m_fileIcons;
 };
 

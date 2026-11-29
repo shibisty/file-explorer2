@@ -1,29 +1,45 @@
 #include "folderview.h"
 
 #include "addressbar.h"
+#include "browserview.h"
+#include "connections.h"
 #include "fileops.h"
+#include "i18n.h"
+#include "iconcache.h"
+#include "providers.h"
 #include "searchmodel.h"
+#include "shellmenu.h"
 #include "thumbnails.h"
+#include "transfers.h"
 #include "uiutil.h"
+#include "vfsmanager.h"
+#include "virtualmodel.h"
+#include "webapps.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QDateTime>
 #include <QDir>
 #include <QDropEvent>
+#include <QFileDialog>
 #include <QFileIconProvider>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QListView>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
-#include <QMouseEvent>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QRegularExpression>
+#include <QScreen>
+#include <QSet>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QTimer>
 #include <QToolButton>
@@ -33,6 +49,9 @@
 #include <QWheelEvent>
 
 namespace {
+
+const char *kCutMime = "application/x-explorer2-vfs-cut";
+
 QFileIconProvider *iconProvider()
 {
     // В Qt 6 у QFileSystemModel по умолчанию провайдер без значков стиля.
@@ -50,6 +69,79 @@ QToolButton *navButton(QWidget *parent, const QIcon &icon, const QString &tip)
     b->setIconSize(QSize(16, 16));
     return b;
 }
+
+void setupDetailsView(QTreeView *v)
+{
+    v->setRootIsDecorated(false);
+    v->setItemsExpandable(false);
+    v->setUniformRowHeights(true);
+    v->setSortingEnabled(true);
+    v->setExpandsOnDoubleClick(false);
+    v->setAllColumnsShowFocus(true);
+    v->header()->setStretchLastSection(false);
+    v->header()->setSectionsMovable(true);
+}
+
+// Меню, у которого самые важные пункты оказываются ближе к курсору: если меню
+// не помещается под курсором и открывается вверх — разделы идут в обратном порядке.
+// Не помещается на экран целиком — прокручивается.
+class NearCursorMenu
+{
+public:
+    using Section = QList<QObject *>; // QAction* или QMenu*
+
+    void add(int section, QObject *entry)
+    {
+        if (section >= m_sections.size())
+            m_sections.resize(section + 1);
+        m_sections[section] << entry;
+    }
+
+    void exec(QMenu *menu, const QPoint &pos)
+    {
+        menu->setStyleSheet(QStringLiteral("QMenu { menu-scrollable: 1; }"));
+        fill(menu, false);
+        const QSize sz = menu->sizeHint();
+        const QScreen *screen = QGuiApplication::screenAt(pos);
+        const QRect avail = screen ? screen->availableGeometry() : QRect(0, 0, 1920, 1080);
+        const int below = avail.bottom() - pos.y();
+        const int above = pos.y() - avail.top();
+        QPoint at = pos;
+        if (sz.height() > below && above > below) {
+            fill(menu, true);
+            at.setY(qMax(avail.top(), pos.y() - menu->sizeHint().height()));
+        }
+        menu->exec(at);
+    }
+
+private:
+    void fill(QMenu *menu, bool reversed)
+    {
+        menu->clear();
+        QVector<Section> secs;
+        for (const Section &s : std::as_const(m_sections)) {
+            if (!s.isEmpty())
+                secs << s;
+        }
+        if (reversed) {
+            std::reverse(secs.begin(), secs.end());
+            for (Section &s : secs)
+                std::reverse(s.begin(), s.end());
+        }
+        for (int i = 0; i < secs.size(); ++i) {
+            if (i > 0)
+                menu->addSeparator();
+            for (QObject *o : std::as_const(secs[i])) {
+                if (auto *m = qobject_cast<QMenu *>(o))
+                    menu->addMenu(m);
+                else if (auto *a = qobject_cast<QAction *>(o))
+                    menu->addAction(a);
+            }
+        }
+    }
+    QVector<Section> m_sections;
+};
+
 } // namespace
 
 FolderView::FolderView(ThumbnailCache *thumbs, QWidget *parent)
@@ -60,9 +152,30 @@ FolderView::FolderView(ThumbnailCache *thumbs, QWidget *parent)
     m_fsModel->setReadOnly(false);
     m_fsModel->setResolveSymlinks(true);
     m_fsModel->setIconProvider(iconProvider());
+    // Скрытые и системные файлы видны всегда
+    m_fsModel->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::AllDirs | QDir::Drives | QDir::System | QDir::Hidden);
     m_searchModel = new SearchModel(this);
+    m_searchModel->setDisplayDir([](const QString &d) { return VfsManager::instance()->displayPath(d); });
+    m_virtualModel = new VirtualModel(this);
+    connect(m_virtualModel, &VirtualModel::renameRequested, this, [this](int row, const QString &newName) {
+        if (!m_session)
+            return;
+        const QString from = m_virtualModel->innerPathAt(row);
+        const QString to = vJoin(m_loc.inner, newName);
+        QPointer<VfsSession> s = m_session;
+        s->exec(this, [=](Provider *p, QString *e) { return p->rename(from, to, e); }, [=](bool ok, const QString &e) {
+            if (!ok)
+                QMessageBox::warning(this, L("Переименование"), e);
+            if (s)
+                s->invalidate(vParent(from));
+        });
+    });
+#ifdef Q_OS_WIN
+    m_lastShell = TerminalPanel::Cmd;
+#else
+    m_lastShell = TerminalPanel::Bash;
+#endif
     buildUi();
-    setShowHidden(false);
 }
 
 FolderView::~FolderView()
@@ -72,7 +185,6 @@ FolderView::~FolderView()
 
 void FolderView::buildUi()
 {
-    const QColor fg = palette().color(QPalette::WindowText);
     auto *lay = new QVBoxLayout(this);
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(2);
@@ -82,10 +194,10 @@ void FolderView::buildUi()
     auto *bl = new QHBoxLayout(bar);
     bl->setContentsMargins(2, 2, 2, 0);
     bl->setSpacing(1);
-    m_backBtn = navButton(bar, glyphIcon(0xE72B, QStyle::SP_ArrowBack, fg), QStringLiteral("Назад (Alt+←)"));
-    m_forwardBtn = navButton(bar, glyphIcon(0xE72A, QStyle::SP_ArrowForward, fg), QStringLiteral("Вперёд (Alt+→)"));
-    m_upBtn = navButton(bar, glyphIcon(0xE74A, QStyle::SP_FileDialogToParent, fg), QStringLiteral("Вверх (Alt+↑)"));
-    m_refreshBtn = navButton(bar, glyphIcon(0xE72C, QStyle::SP_BrowserReload, fg), QStringLiteral("Обновить (F5)"));
+    m_backBtn = navButton(bar, glyphIcon(0xE72B, QStyle::SP_ArrowBack), L("Назад (Alt+←)"));
+    m_forwardBtn = navButton(bar, glyphIcon(0xE72A, QStyle::SP_ArrowForward), L("Вперёд (Alt+→)"));
+    m_upBtn = navButton(bar, glyphIcon(0xE74A, QStyle::SP_FileDialogToParent), L("Вверх (Alt+↑)"));
+    m_refreshBtn = navButton(bar, glyphIcon(0xE72C, QStyle::SP_BrowserReload), L("Обновить (F5)"));
     connect(m_backBtn, &QToolButton::clicked, this, &FolderView::goBack);
     connect(m_forwardBtn, &QToolButton::clicked, this, &FolderView::goForward);
     connect(m_upBtn, &QToolButton::clicked, this, &FolderView::goUp);
@@ -101,9 +213,8 @@ void FolderView::buildUi()
     m_searchEdit = new QLineEdit(bar);
     m_searchEdit->setClearButtonEnabled(true);
     m_searchEdit->setMinimumWidth(120);
-    m_searchEdit->addAction(glyphIcon(0xE721, QStyle::SP_FileDialogContentsView, palette().color(QPalette::PlaceholderText)),
-                            QLineEdit::LeadingPosition);
-    m_searchEdit->setToolTip(QStringLiteral("Поиск в текущей папке. Примеры: *.jpg   отчёт type:doc   re:^IMG_\\d+   size:>10mb\nF1 — справка"));
+    m_searchEdit->addAction(glyphIcon(0xE721, QStyle::SP_FileDialogContentsView), QLineEdit::LeadingPosition);
+    m_searchEdit->setToolTip(L("Поиск в текущей папке. Примеры: *.jpg   отчёт type:doc   re:^IMG_\\d+   size:>10mb\nF1 — справка"));
     m_searchEdit->installEventFilter(this);
     bl->addWidget(m_searchEdit, 1);
 
@@ -112,26 +223,22 @@ void FolderView::buildUi()
     m_searchOptionsBtn->setAutoRaise(true);
     m_searchOptionsBtn->setFocusPolicy(Qt::NoFocus);
     m_searchOptionsBtn->setPopupMode(QToolButton::InstantPopup);
-    m_searchOptionsBtn->setToolTip(QStringLiteral("Параметры поиска"));
+    m_searchOptionsBtn->setToolTip(L("Параметры поиска"));
     m_searchOptionsBtn->setStyleSheet(QStringLiteral("QToolButton::menu-indicator{image:none;}"));
     m_searchOptionsBtn->setMenu(new QMenu(m_searchOptionsBtn));
     bl->addWidget(m_searchOptionsBtn);
     lay->addWidget(bar);
 
-    // Три представления
-    m_viewStack = new QStackedWidget(this);
+    // Представления и терминал
+    m_splitter = new QSplitter(Qt::Vertical, this);
+    m_splitter->setChildrenCollapsible(false);
+    m_viewStack = new QStackedWidget(m_splitter);
+    m_splitter->addWidget(m_viewStack);
 
     m_detailsView = new QTreeView(m_viewStack);
     m_detailsView->setModel(m_fsModel);
-    m_detailsView->setRootIsDecorated(false);
-    m_detailsView->setItemsExpandable(false);
-    m_detailsView->setUniformRowHeights(true);
-    m_detailsView->setSortingEnabled(true);
+    setupDetailsView(m_detailsView);
     m_detailsView->sortByColumn(0, Qt::AscendingOrder);
-    m_detailsView->setExpandsOnDoubleClick(false);
-    m_detailsView->setAllColumnsShowFocus(true);
-    m_detailsView->header()->setStretchLastSection(false);
-    m_detailsView->header()->setSectionsMovable(true);
     m_detailsView->header()->moveSection(3, 1); // Имя | Дата изменения | Тип | Размер
     m_detailsView->header()->moveSection(3, 2);
     m_detailsView->setColumnWidth(0, 300);
@@ -139,6 +246,18 @@ void FolderView::buildUi()
     m_detailsView->setColumnWidth(2, 150);
     m_detailsView->setColumnWidth(3, 140);
     m_viewStack->addWidget(m_detailsView);
+
+    m_virtualView = new QTreeView(m_viewStack);
+    m_virtualView->setModel(m_virtualModel);
+    setupDetailsView(m_virtualView);
+    m_virtualView->sortByColumn(0, Qt::AscendingOrder);
+    m_virtualView->header()->moveSection(3, 1);
+    m_virtualView->header()->moveSection(3, 2);
+    m_virtualView->setColumnWidth(0, 300);
+    m_virtualView->setColumnWidth(1, 90);
+    m_virtualView->setColumnWidth(2, 150);
+    m_virtualView->setColumnWidth(3, 140);
+    m_viewStack->addWidget(m_virtualView);
 
     m_iconView = new QListView(m_viewStack);
     m_iconView->setModel(m_fsModel);
@@ -152,14 +271,8 @@ void FolderView::buildUi()
 
     m_resultsView = new QTreeView(m_viewStack);
     m_resultsView->setModel(m_searchModel);
-    m_resultsView->setRootIsDecorated(false);
-    m_resultsView->setItemsExpandable(false);
-    m_resultsView->setUniformRowHeights(true);
-    m_resultsView->setSortingEnabled(true);
+    setupDetailsView(m_resultsView);
     m_resultsView->header()->setSortIndicator(-1, Qt::AscendingOrder);
-    m_resultsView->header()->setSectionsMovable(true);
-    m_resultsView->header()->setStretchLastSection(false);
-    m_resultsView->setAllColumnsShowFocus(true);
     m_resultsView->setColumnWidth(SearchModel::Name, 260);
     m_resultsView->setColumnWidth(SearchModel::Folder, 320);
     m_resultsView->setColumnWidth(SearchModel::Modified, 130);
@@ -167,9 +280,8 @@ void FolderView::buildUi()
     m_resultsView->setColumnWidth(SearchModel::Size, 90);
     m_viewStack->addWidget(m_resultsView);
 
-    for (QAbstractItemView *v : {static_cast<QAbstractItemView *>(m_detailsView),
-                                 static_cast<QAbstractItemView *>(m_iconView),
-                                 static_cast<QAbstractItemView *>(m_resultsView)}) {
+    for (QAbstractItemView *v : {static_cast<QAbstractItemView *>(m_detailsView), static_cast<QAbstractItemView *>(m_virtualView),
+                                 static_cast<QAbstractItemView *>(m_iconView), static_cast<QAbstractItemView *>(m_resultsView)}) {
         v->setFrameShape(QFrame::NoFrame);
         v->setSelectionMode(QAbstractItemView::ExtendedSelection);
         v->setEditTriggers(QAbstractItemView::EditKeyPressed | QAbstractItemView::SelectedClicked);
@@ -183,9 +295,8 @@ void FolderView::buildUi()
         v->viewport()->installEventFilter(this);
         v->installEventFilter(this);
     }
-    lay->addWidget(m_viewStack, 1);
+    lay->addWidget(m_splitter, 1);
 
-    // Поиск запускается через паузу после ввода
     m_searchTimer = new QTimer(this);
     m_searchTimer->setSingleShot(true);
     m_searchTimer->setInterval(250);
@@ -207,8 +318,10 @@ void FolderView::buildUi()
     connect(m_fsModel, &QFileSystemModel::directoryLoaded, this, kick);
     connect(m_fsModel, &QAbstractItemModel::rowsInserted, this, kick);
     connect(m_fsModel, &QAbstractItemModel::rowsRemoved, this, kick);
-    connect(m_detailsView->selectionModel(), &QItemSelectionModel::selectionChanged, this, kick);
-    connect(m_resultsView->selectionModel(), &QItemSelectionModel::selectionChanged, this, kick);
+    connect(m_virtualModel, &QAbstractItemModel::modelReset, this, kick);
+    for (QAbstractItemView *v : {static_cast<QAbstractItemView *>(m_detailsView), static_cast<QAbstractItemView *>(m_virtualView),
+                                 static_cast<QAbstractItemView *>(m_resultsView)})
+        connect(v->selectionModel(), &QItemSelectionModel::selectionChanged, this, kick);
 
     setViewMode(Details);
 }
@@ -235,10 +348,10 @@ void FolderView::setSearchMenuActions(const QList<QAction *> &actions)
         {"Документы", "type:doc"}, {"Архивы", "type:archive"}, {"Только папки", "type:folder"},
         {"Больше 100 МБ", "size:>100mb"}, {"Изменены сегодня", "date:today"}, {"За неделю", "date:week"},
     };
-    QMenu *filters = menu->addMenu(QStringLiteral("Добавить фильтр"));
+    QMenu *filters = menu->addMenu(L("Добавить фильтр"));
     for (const auto &s : samples) {
         const QString q = QString::fromUtf8(s.query);
-        filters->addAction(QString::fromUtf8(s.label) + QStringLiteral("    ") + q, this, [this, q] { addSearchFilter(q); });
+        filters->addAction(L(s.label) + QStringLiteral("    ") + q, this, [this, q] { addSearchFilter(q); });
     }
     if (help) {
         menu->addSeparator();
@@ -257,10 +370,26 @@ QString FolderView::normalizePath(const QString &path)
         p = p.mid(1, p.size() - 2);
     if (p.startsWith(QStringLiteral("file:")))
         p = QUrl(p).toLocalFile();
+
+    // Адрес подключения: scheme://id/путь; вместо id можно написать название подключения
+    const int sch = p.indexOf(QStringLiteral("://"));
+    if (sch > 1) {
+        VLocation loc = parseLocation(p);
+        const QString id = loc.root.mid(sch + 3);
+        if (!ConnectionStore::instance()->contains(id)) {
+            for (const ConnectionProfile &c : ConnectionStore::instance()->all()) {
+                if (c.displayName().compare(id, Qt::CaseInsensitive) == 0 && c.type == loc.scheme) {
+                    loc.root = loc.scheme + QStringLiteral("://") + c.id;
+                    break;
+                }
+            }
+        }
+        return loc.full();
+    }
+
     p = QDir::fromNativeSeparators(p);
     if (p.startsWith(u'~'))
         p = QDir::homePath() + p.mid(1);
-    // Переменные окружения: %USERPROFILE%, %APPDATA% …
     static const QRegularExpression envRe(QStringLiteral("%([^%]+)%"));
     QRegularExpressionMatch m;
     while ((m = envRe.match(p)).hasMatch()) {
@@ -284,6 +413,16 @@ QString FolderView::parentPath(const QString &path)
 {
     if (path.isEmpty())
         return QString();
+    const VLocation loc = parseLocation(path);
+    if (loc.kind == VLocation::Remote)
+        return loc.inner == u"/" ? path : loc.root + vParent(loc.inner);
+    if (loc.kind == VLocation::Archive) {
+        if (loc.inner == u"/")
+            return normalizePath(QFileInfo(loc.root).absolutePath());
+        VLocation up = loc;
+        up.inner = vParent(loc.inner);
+        return up.full();
+    }
     QFileInfo fi(path);
     if (fi.isRoot()) {
 #ifdef Q_OS_WIN
@@ -298,19 +437,81 @@ QString FolderView::parentPath(const QString &path)
 QString FolderView::title() const
 {
     if (m_searchActive)
-        return QStringLiteral("Поиск: %1").arg(m_searchEdit->text().trimmed());
+        return L("Поиск: %1").arg(m_searchEdit->text().trimmed());
+    if (m_loc.kind == VLocation::Remote)
+        return m_loc.inner == u"/" ? VfsManager::instance()->rootTitle(m_loc) : vName(m_loc.inner);
+    if (m_loc.kind == VLocation::Archive)
+        return m_loc.inner == u"/" ? QFileInfo(m_loc.root).fileName() : vName(m_loc.inner);
     return AddressBar::displayName(m_currentPath);
+}
+
+QIcon FolderView::icon() const
+{
+    if (m_loc.kind == VLocation::Archive)
+        return IconCache::archiveIcon();
+    if (m_loc.kind == VLocation::Remote)
+        return IconCache::iconForScheme(m_loc.scheme);
+    if (m_currentPath.isEmpty())
+        return iconProvider()->icon(QFileIconProvider::Computer);
+    return iconProvider()->icon(QFileInfo(m_currentPath));
+}
+
+bool FolderView::isWritable() const
+{
+    if (m_loc.isVirtual())
+        return m_session && m_session->writable();
+    return !m_currentPath.isEmpty();
+}
+
+void FolderView::openConnection(const QString &connectionId)
+{
+    const ConnectionProfile p = ConnectionStore::instance()->get(connectionId);
+    if (p.id.isEmpty())
+        return;
+    const QString root = p.type + QStringLiteral("://") + p.id;
+    VLocation loc = parseLocation(root);
+    QString err;
+    VfsSession *s = VfsManager::instance()->session(loc, &err);
+    if (!s) {
+        QMessageBox::warning(this, p.displayName(), err);
+        return;
+    }
+    const QString fallback = initialPathFor(p);
+    emit message(L("Подключение к %1…").arg(p.displayName()));
+    s->exec(this, [](Provider *, QString *) { return true; }, [=](bool ok, const QString &e) {
+        if (!ok) {
+            QMessageBox::warning(this, p.displayName(), e);
+            VfsManager::instance()->close(root);
+            return;
+        }
+        // Начальная папка — по ответу провайдера (домашняя на SFTP)
+        auto initial = std::make_shared<QString>(fallback);
+        s->exec(this, [initial](Provider *pr, QString *) {
+            *initial = pr->initialPath();
+            return true;
+        }, [=](bool, const QString &) { navigate(root + *initial); });
+    });
 }
 
 void FolderView::navigate(const QString &rawPath, bool addToHistory)
 {
     const QString path = normalizePath(rawPath);
-    if (!path.isEmpty()) {
+    const VLocation loc = parseLocation(path);
+    QPointer<VfsSession> session;
+
+    if (loc.isVirtual()) {
+        QString err;
+        session = VfsManager::instance()->session(loc, &err);
+        if (!session) {
+            QMessageBox::warning(this, L("Проводник"), err);
+            m_address->setPath(m_currentPath);
+            return;
+        }
+    } else if (!path.isEmpty()) {
         const QFileInfo fi(path);
         if (!fi.exists()) {
-            QMessageBox::warning(this, QStringLiteral("Проводник"),
-                                 QStringLiteral("Не удаётся найти «%1». Проверьте правильность написания.")
-                                     .arg(QDir::toNativeSeparators(rawPath)));
+            QMessageBox::warning(this, L("Проводник"),
+                                 L("Не удаётся найти «%1». Проверьте правильность написания.").arg(QDir::toNativeSeparators(rawPath)));
             m_address->setPath(m_currentPath);
             return;
         }
@@ -328,23 +529,66 @@ void FolderView::navigate(const QString &rawPath, bool addToHistory)
         m_backStack << m_currentPath;
         m_forwardStack.clear();
     }
+    const QString previous = m_currentPath;
     m_currentPath = path.isNull() ? QStringLiteral("") : path;
+    m_loc = loc;
+    m_loadError.clear();
 
-    m_fsModel->setRootPath(path);
-    const QModelIndex root = m_fsModel->index(path);
-    m_detailsView->setRootIndex(root);
-    if (m_iconView->model() == m_fsModel)
-        m_iconView->setRootIndex(root);
+    if (m_session && m_session != session)
+        disconnect(m_session, nullptr, this, nullptr);
+    m_session = session;
+
+    if (loc.isVirtual()) {
+        if (session) {
+            disconnect(session, &VfsSession::changed, this, nullptr);
+            connect(session, &VfsSession::changed, this, [this](const QString &dir) {
+                if (m_loc.isVirtual() && dir == m_loc.inner)
+                    loadVirtual(false);
+            });
+        }
+        m_virtualModel->setLocation(loc, session);
+        loadVirtual(true);
+    } else {
+        m_fsModel->setRootPath(path);
+        const QModelIndex root = m_fsModel->index(path);
+        m_detailsView->setRootIndex(root);
+        if (m_iconView->model() == m_fsModel)
+            m_iconView->setRootIndex(root);
+    }
     m_detailsView->clearSelection();
     m_iconView->clearSelection();
     m_detailsView->scrollToTop();
     m_iconView->scrollToTop();
+    updateViews();
 
-    m_address->setPath(path);
-    m_searchEdit->setPlaceholderText(QStringLiteral("Поиск: %1").arg(AddressBar::displayName(path)));
+    m_address->setPath(m_currentPath);
+    m_searchEdit->setPlaceholderText(L("Поиск: %1").arg(title()));
     updateNav();
     emit pathChanged();
     m_statusTimer->start();
+    Q_UNUSED(previous)
+}
+
+void FolderView::loadVirtual(bool useCache)
+{
+    if (!m_session)
+        return;
+    m_virtualModel->setLoading(true);
+    const VLocation loc = m_loc;
+    m_session->list(loc.inner, this, [this, loc](bool ok, const QVector<VEntry> &entries, const QString &err) {
+        if (m_loc.root != loc.root || m_loc.inner != loc.inner)
+            return; // уже ушли в другую папку
+        m_virtualModel->setLoading(false);
+        if (ok) {
+            m_loadError.clear();
+            m_virtualModel->setEntries(entries);
+        } else {
+            m_loadError = err;
+            m_virtualModel->setEntries({});
+            emit message(err);
+        }
+        m_statusTimer->start();
+    }, useCache);
 }
 
 void FolderView::goBack()
@@ -378,11 +622,17 @@ void FolderView::goUp()
     if (parent == child)
         return;
     navigate(parent);
-    // Как в Проводнике: выделяем папку, из которой пришли.
-    const QModelIndex idx = m_fsModel->index(child);
-    if (idx.isValid()) {
-        currentView()->setCurrentIndex(idx);
-        currentView()->scrollTo(idx);
+    // Как в Проводнике: выделяем папку (или архив), из которой пришли.
+    const QString childName = parseLocation(child).isVirtual() && parseLocation(child).inner != u"/" ? vName(parseLocation(child).inner)
+                                                                                                    : QFileInfo(parseLocation(child).root).fileName();
+    if (!m_loc.isVirtual()) {
+        const QModelIndex idx = m_fsModel->index(parseLocation(child).isVirtual() ? parseLocation(child).root : child);
+        if (idx.isValid()) {
+            currentView()->setCurrentIndex(idx);
+            currentView()->scrollTo(idx);
+        }
+    } else {
+        QTimer::singleShot(300, this, [this, childName] { selectName(childName, false); });
     }
 }
 
@@ -390,6 +640,11 @@ void FolderView::refresh()
 {
     if (m_searchActive) {
         startSearch();
+        return;
+    }
+    if (m_loc.isVirtual()) {
+        if (m_session)
+            m_session->invalidate(m_loc.inner); // сигнал changed перечитает папку
         return;
     }
     const QString p = m_currentPath;
@@ -427,6 +682,26 @@ void FolderView::focusSearch()
 void FolderView::focusView()
 {
     currentView()->setFocus();
+}
+
+void FolderView::selectName(const QString &name, bool edit)
+{
+    QModelIndex idx;
+    if (m_loc.isVirtual()) {
+        const int row = m_virtualModel->rowOfName(name);
+        if (row >= 0)
+            idx = m_virtualModel->index(row, 0);
+    } else {
+        idx = m_fsModel->index(m_currentPath + u'/' + name);
+    }
+    if (!idx.isValid())
+        return;
+    QAbstractItemView *v = currentView();
+    v->setFocus();
+    v->setCurrentIndex(idx);
+    v->scrollTo(idx);
+    if (edit)
+        v->edit(idx);
 }
 
 // ---------------------------------------------------------------- вид
@@ -476,15 +751,22 @@ void FolderView::updateViews()
 {
     QAbstractItemView *target = nullptr;
     if (m_viewMode == Details) {
-        target = m_searchActive ? static_cast<QAbstractItemView *>(m_resultsView) : m_detailsView;
+        if (m_searchActive)
+            target = m_resultsView;
+        else if (m_loc.isVirtual())
+            target = m_virtualView;
+        else
+            target = m_detailsView;
     } else {
-        QAbstractItemModel *want = m_searchActive ? static_cast<QAbstractItemModel *>(m_searchModel) : m_fsModel;
+        QAbstractItemModel *want = m_searchActive ? static_cast<QAbstractItemModel *>(m_searchModel)
+                                   : m_loc.isVirtual() ? static_cast<QAbstractItemModel *>(m_virtualModel)
+                                                       : m_fsModel;
         if (m_iconView->model() != want) {
             m_iconView->setModel(want);
             connect(m_iconView->selectionModel(), &QItemSelectionModel::selectionChanged, this,
                     [this] { m_statusTimer->start(); });
         }
-        m_iconView->setRootIndex(m_searchActive ? QModelIndex() : m_fsModel->index(m_currentPath));
+        m_iconView->setRootIndex(m_searchActive || m_loc.isVirtual() ? QModelIndex() : m_fsModel->index(m_currentPath));
         target = m_iconView;
     }
     QWidget *fw = QApplication::focusWidget();
@@ -496,20 +778,12 @@ void FolderView::updateViews()
     m_statusTimer->start();
 }
 
-void FolderView::setShowHidden(bool on)
-{
-    QDir::Filters f = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::AllDirs | QDir::Drives | QDir::System;
-    if (on)
-        f |= QDir::Hidden;
-    m_fsModel->setFilter(f);
-    m_searchOpt.includeHidden = on;
-}
-
 void FolderView::setSearchOptions(const SearchOptions &opt)
 {
     const bool changed = opt.recursive != m_searchOpt.recursive || opt.caseSensitive != m_searchOpt.caseSensitive
-                         || opt.includeHidden != m_searchOpt.includeHidden;
+                         || opt.searchArchives != m_searchOpt.searchArchives;
     m_searchOpt = opt;
+    m_searchOpt.includeHidden = true;
     if (changed && m_searchActive)
         startSearch();
 }
@@ -526,8 +800,10 @@ QByteArray FolderView::resultsHeaderState() const
 
 void FolderView::restoreHeaderState(const QByteArray &details, const QByteArray &results)
 {
-    if (!details.isEmpty())
+    if (!details.isEmpty()) {
         m_detailsView->header()->restoreState(details);
+        m_virtualView->header()->restoreState(details);
+    }
     if (!results.isEmpty())
         m_resultsView->header()->restoreState(results);
 }
@@ -561,21 +837,48 @@ void FolderView::startSearch()
     if (!error.isEmpty() || q.isEmpty())
         return;
 
-    QStringList roots;
-    if (m_currentPath.isEmpty()) {
-        for (const QFileInfo &d : QDir::drives())
-            roots << d.absoluteFilePath();
-    } else {
-        roots << m_currentPath;
-    }
-
     const bool wasInSearch = m_searchActive;
     m_searchActive = true;
     m_thumbs->cancelPending();
-    m_searchModel->startSearch(roots, q, m_searchOpt);
+    if (m_vsearchCancel)
+        m_vsearchCancel->store(true);
+
+    if (m_loc.isVirtual()) {
+        if (!m_session)
+            return;
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        m_vsearchCancel = cancel;
+        m_searchModel->startExternal([cancel] { cancel->store(true); });
+        QPointer<SearchModel> model = m_searchModel;
+        m_session->search(m_loc.inner, q, cancel, this,
+                          [model, cancel](const QVector<SearchHit> &hits) {
+                              if (model && !cancel->load())
+                                  model->addHits(hits);
+                          },
+                          [model, cancel](qint64 s, qint64 d) {
+                              if (model && !cancel->load())
+                                  model->setExternalProgress(s, d);
+                          },
+                          [this, model, cancel](bool ok, const QString &err) {
+                              if (!model || cancel->load())
+                                  return;
+                              model->finishExternal(false);
+                              if (!ok)
+                                  emit message(err);
+                          });
+    } else {
+        QStringList roots;
+        if (m_currentPath.isEmpty()) {
+            for (const QFileInfo &d : QDir::drives())
+                roots << d.absoluteFilePath();
+        } else {
+            roots << m_currentPath;
+        }
+        m_searchModel->startSearch(roots, q, m_searchOpt);
+    }
     if (!wasInSearch)
         updateViews();
-    m_address->setPath(m_currentPath, QStringLiteral("Результаты поиска"));
+    m_address->setPath(m_currentPath, L("Результаты поиска"));
     updateNav();
     emit pathChanged();
     m_statusTimer->start();
@@ -584,6 +887,8 @@ void FolderView::startSearch()
 void FolderView::exitSearch(bool clearText)
 {
     m_searchTimer->stop();
+    if (m_vsearchCancel)
+        m_vsearchCancel->store(true);
     m_searchModel->clear();
     const bool was = m_searchActive;
     m_searchActive = false;
@@ -620,13 +925,13 @@ QString FolderView::searchText() const
 {
     if (!m_searchActive)
         return QString();
-    const QString scanned = QStringLiteral("просмотрено %1 объектов в %2 папках")
+    const QString scanned = L("просмотрено %1 объектов в %2 папках")
                                 .arg(humanCount(m_searchModel->scannedEntries()), humanCount(m_searchModel->scannedDirs()));
     if (m_searchModel->isRunning())
-        return QStringLiteral("Поиск… найдено %1 · %2").arg(humanCount(m_searchModel->rowCount()), scanned);
-    QString t = QStringLiteral("Найдено %1 · %2").arg(humanCount(m_searchModel->rowCount()), scanned);
+        return L("Поиск… найдено %1 · %2").arg(humanCount(m_searchModel->rowCount()), scanned);
+    QString t = L("Найдено %1 · %2").arg(humanCount(m_searchModel->rowCount()), scanned);
     if (m_searchModel->limitReached())
-        t += QStringLiteral(" · показаны первые результаты");
+        t += L(" · показаны первые результаты");
     return t;
 }
 
@@ -638,6 +943,8 @@ QString FolderView::pathAt(const QModelIndex &index) const
         return QString();
     if (index.model() == m_searchModel)
         return m_searchModel->filePath(index.row());
+    if (index.model() == m_virtualModel)
+        return m_virtualModel->pathAt(index.row());
     return m_fsModel->filePath(index);
 }
 
@@ -645,6 +952,8 @@ bool FolderView::isDirAt(const QModelIndex &index) const
 {
     if (index.model() == m_searchModel)
         return m_searchModel->isDir(index.row());
+    if (index.model() == m_virtualModel)
+        return m_virtualModel->entry(index.row()).isDir;
     return m_fsModel->isDir(index);
 }
 
@@ -660,29 +969,53 @@ QStringList FolderView::selectedPaths() const
     return out;
 }
 
+void FolderView::openPath(const QString &path, bool isDir)
+{
+    if (isDir) {
+        navigate(path);
+        return;
+    }
+    const VLocation loc = parseLocation(path);
+    if (loc.kind == VLocation::Archive && loc.inner == QLatin1String("/")) {
+        navigate(path); // сам файл архива на диске — открываем как папку
+        return;
+    }
+    if (loc.isVirtual()) {
+        // Архив внутри архива или на сервере — скачиваем и открываем как файл
+        Transfers::openVirtualFile(this, path);
+        return;
+    }
+    if (isArchiveFileName(path)) {
+        navigate(path); // архив — как папка
+        return;
+    }
+    const QVector<WebApp> apps = WebApps::apps();
+    if (const WebApp *app = WebApps::defaultFor(path, apps)) {
+        emit openWebRequested(BrowserView::appUrlFor(*app, path), path);
+        return;
+    }
+    FileOps::openPath(path);
+}
+
 void FolderView::activate(const QModelIndex &index)
 {
-    if (!index.isValid())
-        return;
-    const QString p = pathAt(index);
-    if (isDirAt(index))
-        navigate(p);
-    else
-        FileOps::openPath(p);
+    if (index.isValid())
+        openPath(pathAt(index), isDirAt(index));
 }
 
 void FolderView::openSelected()
 {
-    const QStringList paths = selectedPaths();
-    if (paths.size() == 1 && QFileInfo(paths.first()).isDir()) {
-        navigate(paths.first());
+    QAbstractItemView *v = currentView();
+    const QModelIndexList rows = v->selectionModel()->selectedRows(0);
+    if (rows.size() == 1) {
+        activate(rows.first());
         return;
     }
-    for (const QString &p : paths) {
-        if (QFileInfo(p).isDir())
-            emit openInNewTab(p);
+    for (const QModelIndex &i : rows) {
+        if (isDirAt(i))
+            emit openInNewTab(pathAt(i));
         else
-            FileOps::openPath(p);
+            openPath(pathAt(i), false);
     }
 }
 
@@ -691,21 +1024,49 @@ void FolderView::copySelected(bool cut)
     const QStringList paths = selectedPaths();
     if (paths.isEmpty())
         return;
-    FileOps::setClipboard(paths, cut);
-    emit message(cut ? QStringLiteral("Вырезано: %1").arg(paths.size()) : QStringLiteral("Скопировано: %1").arg(paths.size()));
+    bool anyVirtual = false;
+    for (const QString &p : paths)
+        anyVirtual = anyVirtual || isVirtualItem(p);
+    if (anyVirtual) {
+        auto *mime = new QMimeData;
+        mime->setData(QString::fromLatin1(VirtualModel::kMime), paths.join(u'\n').toUtf8());
+        mime->setData(QString::fromLatin1(kCutMime), cut ? "1" : "0");
+        QStringList shown;
+        for (const QString &p : paths)
+            shown << VfsManager::instance()->displayPath(p);
+        mime->setText(shown.join(u'\n'));
+        QApplication::clipboard()->setMimeData(mime);
+    } else {
+        FileOps::setClipboard(paths, cut);
+    }
+    emit message(cut ? L("Вырезано: %1").arg(paths.size()) : L("Скопировано: %1").arg(paths.size()));
 }
 
 void FolderView::paste()
 {
-    if (m_currentPath.isEmpty())
+    if (m_currentPath.isEmpty() || m_searchActive)
         return;
+    const QMimeData *m = QApplication::clipboard()->mimeData();
+    QStringList src;
     bool cut = false;
-    const QStringList src = FileOps::clipboardPaths(&cut);
+    if (m && m->hasFormat(QString::fromLatin1(VirtualModel::kMime))) {
+        src = QString::fromUtf8(m->data(QString::fromLatin1(VirtualModel::kMime))).split(u'\n', Qt::SkipEmptyParts);
+        cut = m->data(QString::fromLatin1(kCutMime)) == "1";
+    } else {
+        src = FileOps::clipboardPaths(&cut);
+    }
     if (src.isEmpty())
         return;
-    if (FileOps::copyOrMove(this, src, m_currentPath, cut) && cut)
-        QApplication::clipboard()->clear();
-    emit filesChanged(src);
+    QPointer<FolderView> guard(this);
+    Transfers::copyOrMove(this, src, m_currentPath, cut, [guard, cut](const QStringList &touched) {
+        if (!guard)
+            return;
+        if (cut)
+            QApplication::clipboard()->clear();
+        emit guard->filesChanged(touched);
+        if (guard->m_loc.isVirtual())
+            guard->loadVirtual(false);
+    });
 }
 
 void FolderView::deleteSelected(bool permanent)
@@ -713,8 +1074,26 @@ void FolderView::deleteSelected(bool permanent)
     const QStringList paths = selectedPaths();
     if (paths.isEmpty())
         return;
-    FileOps::remove(this, paths, permanent);
-    emit filesChanged(paths);
+    QStringList local, remote;
+    for (const QString &p : paths)
+        (isVirtualItem(p) ? remote : local) << p;
+    if (!local.isEmpty()) {
+        FileOps::remove(this, local, permanent);
+        emit filesChanged(local);
+    }
+    if (!remote.isEmpty()) {
+        if (parseLocation(remote.first()).kind == VLocation::Archive) {
+            QMessageBox::information(this, L("Удаление"), L("Удалять файлы внутри архива нельзя — архив открыт только для чтения."));
+            return;
+        }
+        QPointer<FolderView> guard(this);
+        Transfers::removeVirtual(this, remote, [guard, remote] {
+            if (guard) {
+                guard->m_searchModel->removePaths(remote);
+                emit guard->filesChanged(remote);
+            }
+        });
+    }
 }
 
 void FolderView::forgetPaths(const QStringList &paths)
@@ -736,10 +1115,28 @@ void FolderView::newFolder()
 {
     if (m_currentPath.isEmpty() || m_searchActive)
         return;
-    const QString name = FileOps::uniqueName(m_currentPath, QStringLiteral("Новая папка"));
+    if (m_loc.isVirtual()) {
+        if (!isWritable())
+            return;
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, L("Создать папку"), L("Имя папки:"), QLineEdit::Normal, L("Новая папка"), &ok).trimmed();
+        if (!ok || name.isEmpty())
+            return;
+        const QString path = vJoin(m_loc.inner, name);
+        QPointer<VfsSession> s = m_session;
+        s->exec(this, [path](Provider *p, QString *e) { return p->mkdir(path, e); }, [=](bool done, const QString &e) {
+            if (!done)
+                QMessageBox::warning(this, L("Создать папку"), e);
+            if (s)
+                s->invalidate(m_loc.inner);
+            QTimer::singleShot(500, this, [this, name] { selectName(name, false); });
+        });
+        return;
+    }
+    const QString name = FileOps::uniqueName(m_currentPath, L("Новая папка"));
     const QModelIndex idx = m_fsModel->mkdir(m_fsModel->index(m_currentPath), name);
     if (!idx.isValid()) {
-        QMessageBox::warning(this, QStringLiteral("Проводник"), QStringLiteral("Не удалось создать папку."));
+        QMessageBox::warning(this, L("Проводник"), L("Не удалось создать папку."));
         return;
     }
     QAbstractItemView *v = currentView();
@@ -754,11 +1151,15 @@ void FolderView::copyPathToClipboard()
     QStringList paths = selectedPaths();
     if (paths.isEmpty() && !m_currentPath.isEmpty())
         paths << m_currentPath;
-    QStringList native;
-    for (const QString &p : std::as_const(paths))
-        native << u'"' + QDir::toNativeSeparators(p) + u'"';
-    QApplication::clipboard()->setText(native.join(u'\n'));
-    emit message(QStringLiteral("Путь скопирован"));
+    QStringList shown;
+    for (const QString &p : std::as_const(paths)) {
+        if (parseLocation(p).kind == VLocation::Remote)
+            shown << VfsManager::instance()->displayPath(p);
+        else
+            shown << u'"' + QDir::toNativeSeparators(p) + u'"';
+    }
+    QApplication::clipboard()->setText(shown.join(u'\n'));
+    emit message(L("Путь скопирован"));
 }
 
 void FolderView::showProperties()
@@ -766,8 +1167,26 @@ void FolderView::showProperties()
     QStringList paths = selectedPaths();
     if (paths.isEmpty() && !m_currentPath.isEmpty())
         paths << m_currentPath;
-    if (!paths.isEmpty())
-        FileOps::showProperties(this, paths.first());
+    if (paths.isEmpty())
+        return;
+    const QString p = paths.first();
+    if (!isVirtualItem(p)) {
+        FileOps::showProperties(this, p);
+        return;
+    }
+    // Сведения о файле на сервере или в архиве
+    QAbstractItemView *v = currentView();
+    QString text = VfsManager::instance()->displayPath(p);
+    const QModelIndex idx = v->currentIndex();
+    if (idx.isValid() && idx.model() == m_virtualModel) {
+        const VEntry &e = m_virtualModel->entry(idx.row());
+        text += QStringLiteral("\n\n") + L("Тип: %1").arg(IconCache::type(e.name, e.isDir));
+        if (!e.isDir)
+            text += u'\n' + L("Размер: %1 (%2 байт)").arg(QLocale::system().formattedDataSize(e.size)).arg(QLocale::system().toString(e.size));
+        if (e.mtime > 0)
+            text += u'\n' + L("Изменён: %1").arg(QLocale::system().toString(QDateTime::fromMSecsSinceEpoch(e.mtime), QLocale::LongFormat));
+    }
+    QMessageBox::information(this, L("Свойства"), text);
 }
 
 void FolderView::openContainingFolder()
@@ -776,13 +1195,45 @@ void FolderView::openContainingFolder()
     if (paths.isEmpty())
         return;
     const QString target = paths.first();
-    navigate(QFileInfo(target).absolutePath());
-    const QModelIndex idx = m_fsModel->index(target);
-    if (idx.isValid()) {
-        currentView()->setCurrentIndex(idx);
-        currentView()->scrollTo(idx);
-    }
+    const QString parent = parentPath(target);
+    navigate(parent);
+    const VLocation tl = parseLocation(target);
+    const QString name = tl.isVirtual() && tl.inner != u"/" ? vName(tl.inner) : QFileInfo(target).fileName();
+    if (m_loc.isVirtual())
+        QTimer::singleShot(400, this, [this, name] { selectName(name, false); });
+    else
+        selectName(name, false);
 }
+
+// Новый элемент после команды «Создать ►» оболочки: выделить и начать переименование, как в Проводнике
+void FolderView::watchForNewItem()
+{
+    if (m_loc.isVirtual() || m_currentPath.isEmpty())
+        return;
+    auto before = std::make_shared<QSet<QString>>();
+    for (const QString &n : QDir(m_currentPath).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
+        before->insert(n);
+    auto tries = std::make_shared<int>(0);
+    auto *timer = new QTimer(this);
+    timer->setInterval(150);
+    const QString dir = m_currentPath;
+    connect(timer, &QTimer::timeout, this, [this, timer, before, tries, dir] {
+        if (++*tries > 30 || m_currentPath != dir) {
+            timer->deleteLater();
+            return;
+        }
+        for (const QString &n : QDir(dir).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {
+            if (!before->contains(n)) {
+                timer->deleteLater();
+                QTimer::singleShot(200, this, [this, n] { selectName(n, true); });
+                return;
+            }
+        }
+    });
+    timer->start();
+}
+
+// ---------------------------------------------------------------- контекстное меню
 
 void FolderView::showContextMenu(const QPoint &pos)
 {
@@ -794,70 +1245,427 @@ void FolderView::showContextMenu(const QPoint &pos)
     }
     if (!idx.isValid())
         v->clearSelection();
+    const QPoint global = v->viewport()->mapToGlobal(pos);
 
     QMenu menu(this);
+    QObject actionOwner; // пункты не должны принадлежать меню: оно пересобирается при открытии вверх
+    NearCursorMenu nm;
+    enum { Primary, Edit, Extra, Last };
+    const auto act = [&](int section, const QString &text, auto slot, const QString &shortcut = QString()) {
+        QAction *a = new QAction(shortcut.isEmpty() ? text : text + u'\t' + shortcut, &actionOwner);
+        QObject::connect(a, &QAction::triggered, this, slot);
+        nm.add(section, a);
+        return a;
+    };
+
     const QStringList paths = selectedPaths();
+    bool localOnly = !m_loc.isVirtual();
+    for (const QString &p : paths)
+        localOnly = localOnly && !isVirtualItem(p);
+    const bool shiftHeld = QGuiApplication::keyboardModifiers() & Qt::ShiftModifier;
+
+    // Меню оболочки Windows (с пунктами 7-Zip и других программ)
+    std::unique_ptr<ShellMenu> shell;
+    QList<ShellMenu::Item> shellItems;
+    if (localOnly && !m_currentPath.isEmpty() && !(paths.isEmpty() && m_searchActive)) {
+        shell = std::make_unique<ShellMenu>(this);
+        // Пункты для файлов из разных папок (результаты поиска) оболочка не строит — только из одной
+        QStringList sameDir;
+        for (const QString &p : paths) {
+            if (QFileInfo(p).absolutePath() == QFileInfo(paths.first()).absolutePath())
+                sameDir << p;
+        }
+        const bool ok = paths.isEmpty() ? shell->loadForBackground(m_currentPath, shiftHeld)
+                                        : sameDir.size() == paths.size() && shell->loadForItems(paths, shiftHeld);
+        if (ok)
+            shellItems = shell->items();
+    }
+    const QString shellDir = paths.isEmpty() ? m_currentPath : QFileInfo(paths.value(0)).absolutePath();
+    ShellMenu *shellPtr = shell.get();
+
+    // Перевод пунктов оболочки в QAction/QMenu
+    bool newContext = false; // идёт перевод подменю «Создать ►»
+    std::function<QObject *(const ShellMenu::Item &, QMenu *)> toQt = [&](const ShellMenu::Item &it, QMenu *parent) -> QObject * {
+        if (!it.children.isEmpty()) {
+            auto *sub = new QMenu(it.text, parent);
+            sub->setIcon(it.icon);
+            sub->setStyleSheet(QStringLiteral("QMenu { menu-scrollable: 1; }"));
+            for (const ShellMenu::Item &c : it.children) {
+                if (c.separator) {
+                    sub->addSeparator();
+                } else if (QObject *o = toQt(c, sub)) {
+                    if (auto *m = qobject_cast<QMenu *>(o))
+                        sub->addMenu(m);
+                    else
+                        sub->addAction(qobject_cast<QAction *>(o));
+                }
+            }
+            return sub;
+        }
+        auto *a = new QAction(it.icon, it.text, parent == &menu ? static_cast<QObject *>(&actionOwner) : parent);
+        a->setEnabled(it.enabled);
+        if (it.checked) {
+            a->setCheckable(true);
+            a->setChecked(true);
+        }
+        const int id = it.id;
+        const bool creates = newContext;
+        QObject::connect(a, &QAction::triggered, this, [this, shellPtr, id, global, shellDir, creates] {
+            shellPtr->invoke(id, global, shellDir);
+            if (creates)
+                watchForNewItem(); // как в Проводнике: новый файл сразу выделить и переименовать
+        });
+        return a;
+    };
+    const auto hasVerb = [](const ShellMenu::Item &it, const QString &verb) {
+        for (const ShellMenu::Item &c : it.children) {
+            if (c.verb == verb)
+                return true;
+        }
+        return false;
+    };
+
+    // Глаголы, которые делаем сами (переименование, вставка с выбором при совпадении имён и т.п.)
+    static const QSet<QString> ours = {
+        QStringLiteral("open"), QStringLiteral("explore"), QStringLiteral("opennewwindow"), QStringLiteral("opennewprocess"),
+        QStringLiteral("opennewtab"), QStringLiteral("find"), QStringLiteral("cut"), QStringLiteral("copy"),
+        QStringLiteral("paste"), QStringLiteral("delete"), QStringLiteral("rename"), QStringLiteral("properties"),
+        QStringLiteral("copyaspath"), QStringLiteral("refresh"), QStringLiteral("view"), QStringLiteral("arrange")};
+
+    int shellProperties = -1, shellDefault = -1, shellLink = -1, shellPasteLink = -1, shellRunAs = -1;
+    QMenu *openWith = nullptr;
+    QMenu *shellNew = nullptr;
+    QList<QObject *> extra;
+    QString defaultVerb;
+    for (const ShellMenu::Item &it : std::as_const(shellItems)) {
+        if (it.separator) {
+            extra << nullptr; // разделитель внутри раздела
+            continue;
+        }
+        if (it.isDefault && it.children.isEmpty()) {
+            shellDefault = it.id;
+            defaultVerb = it.verb;
+        }
+        if (it.verb == u"properties") {
+            shellProperties = it.id;
+            continue;
+        }
+        if (it.verb == u"link") {
+            shellLink = it.id;
+            continue;
+        }
+        if (it.verb == u"pastelink") {
+            shellPasteLink = it.id;
+            continue;
+        }
+        if (it.verb == u"runas") {
+            shellRunAs = it.id;
+            continue;
+        }
+        if (ours.contains(it.verb))
+            continue;
+        if (it.verb == u"openas" || it.verb == u"openwith" || hasVerb(it, QStringLiteral("openas"))) {
+            QObject *o = toQt(it, &menu);
+            openWith = qobject_cast<QMenu *>(o);
+            if (!openWith) {
+                openWith = new QMenu(it.text, &menu);
+                openWith->addAction(qobject_cast<QAction *>(o));
+            }
+            continue;
+        }
+        if (hasVerb(it, QStringLiteral("newfolder"))) {
+            newContext = true;
+            shellNew = qobject_cast<QMenu *>(toQt(it, &menu));
+            newContext = false;
+            continue;
+        }
+        extra << toQt(it, &menu);
+    }
+
     if (!paths.isEmpty()) {
+        // ---- элементы
         const bool single = paths.size() == 1;
-        const bool dir = single && QFileInfo(paths.first()).isDir();
-        QAction *open = menu.addAction(QStringLiteral("Открыть"), this, &FolderView::openSelected);
+        const QModelIndex cur = v->currentIndex();
+        const bool dir = single && cur.isValid() && isDirAt(cur);
+        const bool archive = single && !dir && isArchiveFileName(paths.first()) && !isVirtualItem(paths.first());
+        QAction *open = act(Primary, L("Открыть"), [this] { openSelected(); }, QStringLiteral("Enter"));
         QFont f = open->font();
         f.setBold(true);
         open->setFont(f);
         if (dir)
-            menu.addAction(QStringLiteral("Открыть в новой вкладке"), this, [this, p = paths.first()] { emit openInNewTab(p); });
-        if (single && !dir)
-            menu.addAction(QStringLiteral("Открыть с помощью…"), this, [this, p = paths.first()] { FileOps::openWith(this, p); });
+            act(Primary, L("Открыть в новой вкладке"), [this, p = paths.first()] { emit openInNewTab(p); });
+        if (archive) {
+            const int def = shellDefault;
+            act(Primary, L("Открыть в программе по умолчанию"), [this, shellPtr, def, global, shellDir, p = paths.first()] {
+                if (shellPtr && def >= 0)
+                    shellPtr->invoke(def, global, shellDir);
+                else
+                    FileOps::openPath(p);
+            });
+        }
+        if (single && !dir && !archive && localOnly) {
+            // встроенный браузер: просмотр и свои веб-приложения
+            const QString p = paths.first();
+            const QVector<WebApp> apps = WebApps::appsFor(p);
+            if (apps.size() == 1) {
+                act(Primary, L("Открыть в «%1»").arg(apps.first().name), [this, p, a = apps.first()] { emit openWebRequested(BrowserView::appUrlFor(a, p), p); });
+            } else if (apps.size() > 1) {
+                auto *sub = new QMenu(L("Открыть в веб-приложении"), &menu);
+                for (const WebApp &a : apps)
+                    sub->addAction(a.name, this, [this, p, a] { emit openWebRequested(BrowserView::appUrlFor(a, p), p); });
+                nm.add(Primary, sub);
+            }
+            if (WebApps::isBrowserViewable(p))
+                act(Primary, L("Просмотреть во вкладке"), [this, p] { emit openWebRequested(BrowserView::viewUrlFor(p), p); });
+        }
+        if (shellRunAs >= 0)
+            act(Primary, L("Запуск от имени администратора"), [shellPtr, id = shellRunAs, global, shellDir] { shellPtr->invoke(id, global, shellDir); });
+        if (openWith) {
+            nm.add(Primary, openWith);
+        } else if (single && !dir && localOnly) {
+            act(Primary, L("Открыть с помощью…"), [this, p = paths.first()] { FileOps::openWith(this, p); });
+        }
         if (m_searchActive)
-            menu.addAction(QStringLiteral("Открыть расположение файла"), this, &FolderView::openContainingFolder);
-        menu.addAction(QStringLiteral("Показать в Проводнике Windows"), this,
-                       [p = paths.first()] { FileOps::revealInSystemExplorer(p); });
-        menu.addSeparator();
-        menu.addAction(QStringLiteral("Вырезать\tCtrl+X"), this, [this] { copySelected(true); });
-        menu.addAction(QStringLiteral("Копировать\tCtrl+C"), this, [this] { copySelected(false); });
-        menu.addAction(QStringLiteral("Копировать как путь\tCtrl+Shift+C"), this, &FolderView::copyPathToClipboard);
-        menu.addSeparator();
-        menu.addAction(QStringLiteral("Переименовать\tF2"), this, &FolderView::renameSelected)->setEnabled(single);
-        menu.addAction(QStringLiteral("Удалить\tDel"), this, [this] { deleteSelected(false); });
-        menu.addAction(QStringLiteral("Удалить без корзины\tShift+Del"), this, [this] { deleteSelected(true); });
-        menu.addSeparator();
-        menu.addAction(QStringLiteral("Свойства\tAlt+Enter"), this, &FolderView::showProperties);
+            act(Primary, L("Открыть расположение файла"), [this] { openContainingFolder(); });
+        if (dir && localOnly) {
+            auto *term = new QMenu(L("Терминал в этой папке"), &menu);
+#ifdef Q_OS_WIN
+            const struct { TerminalPanel::Shell s; bool admin; } shells[] = {
+                {TerminalPanel::Cmd, false}, {TerminalPanel::PowerShell, false}, {TerminalPanel::Cmd, true}, {TerminalPanel::PowerShell, true}};
+#else
+            const struct { TerminalPanel::Shell s; bool admin; } shells[] = {{TerminalPanel::Bash, false}};
+#endif
+            for (const auto &sh : shells) {
+                term->addAction(TerminalPanel::shellName(sh.s, sh.admin), this, [this, sh, p = paths.first()] {
+                    navigate(p);
+                    openTerminal(sh.s, sh.admin);
+                });
+            }
+            nm.add(Primary, term);
+        }
+        if (!localOnly) {
+            act(Primary, L("Скачать в…"), [this, paths] {
+                const QString dest = QFileDialog::getExistingDirectory(this, L("Куда сохранить"), QDir::homePath());
+                if (!dest.isEmpty())
+                    Transfers::copyOrMove(this, paths, dest, false);
+            });
+        }
+
+        const bool writable = localOnly || isWritable();
+        if (writable)
+            act(Edit, L("Вырезать"), [this] { copySelected(true); }, QStringLiteral("Ctrl+X"));
+        act(Edit, L("Копировать"), [this] { copySelected(false); }, QStringLiteral("Ctrl+C"));
+        act(Edit, localOnly ? L("Копировать как путь") : L("Копировать адрес"), [this] { copyPathToClipboard(); }, QStringLiteral("Ctrl+Shift+C"));
+        if (shellLink >= 0)
+            act(Edit, L("Создать ярлык"), [shellPtr, id = shellLink, global, shellDir] { shellPtr->invoke(id, global, shellDir); });
+        if (writable) {
+            act(Edit, L("Переименовать"), [this] { renameSelected(); }, QStringLiteral("F2"))->setEnabled(single);
+            act(Edit, L("Удалить"), [this] { deleteSelected(false); }, QStringLiteral("Del"));
+            if (localOnly)
+                act(Edit, L("Удалить без корзины"), [this] { deleteSelected(true); }, QStringLiteral("Shift+Del"));
+        }
+
+        for (QObject *o : std::as_const(extra)) {
+            if (o)
+                nm.add(Extra, o);
+        }
+
+        if (shellProperties >= 0)
+            act(Last, L("Свойства"), [shellPtr, id = shellProperties, global, shellDir] { shellPtr->invoke(id, global, shellDir); }, QStringLiteral("Alt+Enter"));
+        else
+            act(Last, L("Свойства"), [this] { showProperties(); }, QStringLiteral("Alt+Enter"));
+        if (localOnly)
+            act(Last, L("Показать в Проводнике Windows"), [p = paths.first()] { FileOps::revealInSystemExplorer(p); });
     } else {
-        QMenu *view = menu.addMenu(QStringLiteral("Вид"));
+        // ---- пустое место папки
+        const bool writable = isWritable() && !m_searchActive;
+        bool cutFlag = false;
+        const QMimeData *md = QApplication::clipboard()->mimeData();
+        const bool canPaste = writable && md
+                              && (md->hasFormat(QString::fromLatin1(VirtualModel::kMime)) || !FileOps::clipboardPaths(&cutFlag).isEmpty());
+        act(Primary, L("Вставить"), [this] { paste(); }, QStringLiteral("Ctrl+V"))->setEnabled(canPaste);
+        if (shellPasteLink >= 0)
+            act(Primary, L("Вставить ярлык"), [shellPtr, id = shellPasteLink, global, shellDir] { shellPtr->invoke(id, global, shellDir); });
+        if (writable) {
+            auto *create = shellNew ? shellNew : new QMenu(L("Создать"), &menu);
+            create->setIcon(glyphIcon(0xE710, QStyle::SP_FileDialogNewFolder));
+            // «Папку» — нашей командой (сразу с переименованием); пункт оболочки убираем
+            for (QAction *a : create->actions()) {
+                if (a->text().contains(QStringLiteral("Folder"), Qt::CaseInsensitive)
+                    || a->text().contains(QStringLiteral("Папк"), Qt::CaseInsensitive)) {
+                    create->removeAction(a);
+                    break;
+                }
+            }
+            QAction *folder = new QAction(glyphIcon(0xE8F4, QStyle::SP_DirIcon, QColor(0xE8, 0xB3, 0x3A)), L("Папку"), create);
+            connect(folder, &QAction::triggered, this, [this] { newFolder(); });
+            const QList<QAction *> acts = create->actions();
+            create->insertAction(acts.isEmpty() ? nullptr : acts.first(), folder);
+            if (!shellNew && !m_loc.isVirtual()) {
+                create->addAction(L("Текстовый документ"), this, [this] {
+                    const QString name = FileOps::uniqueName(m_currentPath, L("Новый текстовый документ.txt"));
+                    QFile f(m_currentPath + u'/' + name);
+                    if (f.open(QIODevice::WriteOnly)) {
+                        f.close();
+                        QTimer::singleShot(300, this, [this, name] { selectName(name, true); });
+                    }
+                });
+            }
+            nm.add(Primary, create);
+        }
+        if (!m_loc.isVirtual() && !m_currentPath.isEmpty()) {
+            auto *term = new QMenu(L("Открыть терминал здесь"), &menu);
+            term->setIcon(glyphIcon(0xE756, QStyle::SP_ComputerIcon));
+#ifdef Q_OS_WIN
+            const struct { TerminalPanel::Shell s; bool admin; } shells[] = {
+                {TerminalPanel::Cmd, false}, {TerminalPanel::PowerShell, false}, {TerminalPanel::Cmd, true}, {TerminalPanel::PowerShell, true}};
+#else
+            const struct { TerminalPanel::Shell s; bool admin; } shells[] = {{TerminalPanel::Bash, false}};
+#endif
+            for (const auto &sh : shells)
+                term->addAction(TerminalPanel::shellName(sh.s, sh.admin), this, [this, sh] { openTerminal(sh.s, sh.admin); });
+            nm.add(Primary, term);
+        }
+        if (canOpenSsh())
+            act(Primary, L("SSH-терминал"), [this] { openSshTerminal(); });
+        act(Primary, L("Обновить"), [this] { refresh(); }, QStringLiteral("F5"));
+
+        auto *view = new QMenu(L("Вид"), &menu);
         const struct { const char *t; ViewMode m; } modes[] = {
             {"Таблица", Details}, {"Список", List}, {"Обычные значки", MediumIcons},
             {"Крупные значки", LargeIcons}, {"Огромные значки", ExtraLargeIcons}};
         for (const auto &m : modes) {
-            QAction *a = view->addAction(QString::fromUtf8(m.t), this, [this, mode = m.m] {
+            QAction *a = view->addAction(L(m.t), this, [this, mode = m.m] {
                 setViewMode(mode);
                 emit statusChanged();
             });
             a->setCheckable(true);
             a->setChecked(m_viewMode == m.m);
         }
-        menu.addAction(QStringLiteral("Обновить\tF5"), this, &FolderView::refresh);
-        menu.addSeparator();
-        bool cut = false;
-        menu.addAction(QStringLiteral("Вставить\tCtrl+V"), this, &FolderView::paste)
-            ->setEnabled(!m_currentPath.isEmpty() && !FileOps::clipboardPaths(&cut).isEmpty());
-        menu.addAction(QStringLiteral("Создать папку\tCtrl+Shift+N"), this, &FolderView::newFolder)
-            ->setEnabled(!m_currentPath.isEmpty() && !m_searchActive);
-        menu.addSeparator();
+        nm.add(Edit, view);
+        auto *sort = new QMenu(L("Сортировка"), &menu);
+        QTreeView *tv = m_loc.isVirtual() ? m_virtualView : m_detailsView;
+        const struct { const char *t; int col; } cols[] = {{"Имя", 0}, {"Дата изменения", 3}, {"Тип", 2}, {"Размер", 1}};
+        for (const auto &c : cols) {
+            QAction *a = sort->addAction(L(c.t), this, [tv, col = c.col] {
+                const bool same = tv->header()->sortIndicatorSection() == col;
+                const Qt::SortOrder order = same && tv->header()->sortIndicatorOrder() == Qt::AscendingOrder ? Qt::DescendingOrder : Qt::AscendingOrder;
+                tv->sortByColumn(col, order);
+            });
+            a->setCheckable(true);
+            a->setChecked(tv->header()->sortIndicatorSection() == c.col);
+        }
+        nm.add(Edit, sort);
+        act(Edit, L("Выделить всё"), [this] { currentView()->selectAll(); }, QStringLiteral("Ctrl+A"));
+
+        for (QObject *o : std::as_const(extra)) {
+            if (o)
+                nm.add(Extra, o);
+        }
+
         if (!m_currentPath.isEmpty()) {
-            menu.addAction(QStringLiteral("Открыть в Проводнике Windows"), this, [this] { FileOps::openPath(m_currentPath); });
-            menu.addAction(QStringLiteral("Копировать путь к папке"), this, &FolderView::copyPathToClipboard);
-            menu.addAction(QStringLiteral("Свойства"), this, &FolderView::showProperties);
+            act(Last, m_loc.isVirtual() ? L("Копировать адрес папки") : L("Копировать путь к папке"), [this] { copyPathToClipboard(); });
+            if (!m_loc.isVirtual())
+                act(Last, L("Открыть в Проводнике Windows"), [this] { FileOps::openPath(m_currentPath); });
+            if (shellProperties >= 0)
+                act(Last, L("Свойства"), [shellPtr, id = shellProperties, global, shellDir] { shellPtr->invoke(id, global, shellDir); });
+            else
+                act(Last, L("Свойства"), [this] { showProperties(); });
         }
     }
-    menu.exec(v->viewport()->mapToGlobal(pos));
+    nm.exec(&menu, global);
+}
+
+// ---------------------------------------------------------------- терминал
+
+bool FolderView::terminalVisible() const
+{
+    return m_terminal && m_terminal->isVisible();
+}
+
+void FolderView::openTerminal(TerminalPanel::Shell shell, bool elevated)
+{
+    if (!m_terminal) {
+        m_terminal = new TerminalPanel(m_splitter);
+        m_splitter->addWidget(m_terminal);
+        m_splitter->setSizes({qMax(200, height() * 6 / 10), qMax(150, height() * 4 / 10)});
+        connect(m_terminal, &TerminalPanel::closeRequested, this, [this] {
+            m_terminal->hide();
+            focusView();
+        });
+        connect(m_terminal, &TerminalPanel::syncRequested, this, [this] {
+            if (!m_loc.isVirtual())
+                m_terminal->cdTo(m_currentPath);
+        });
+    }
+    m_terminal->show();
+    m_lastShell = shell;
+    m_lastElevated = elevated;
+    const QString cwd = m_loc.isVirtual() || m_currentPath.isEmpty() ? QDir::homePath() : m_currentPath;
+    m_terminal->startShell(shell, elevated, cwd);
+}
+
+void FolderView::toggleTerminal()
+{
+    if (m_terminal && m_terminal->isVisible()) {
+        m_terminal->hide();
+        focusView();
+        return;
+    }
+    if (m_terminal && m_terminal->terminal()->isRunning()) {
+        m_terminal->show();
+        m_terminal->terminal()->setFocus();
+        return;
+    }
+    if (canOpenSsh())
+        openSshTerminal();
+    else
+        openTerminal(m_lastShell, m_lastElevated);
+}
+
+bool FolderView::canOpenSsh() const
+{
+    return m_loc.kind == VLocation::Remote && m_loc.scheme == u"sftp";
+}
+
+void FolderView::openSshTerminal()
+{
+    if (!canOpenSsh())
+        return;
+    const ConnectionProfile p = ConnectionStore::instance()->get(m_loc.root.mid(m_loc.root.indexOf(QStringLiteral("://")) + 3));
+    if (p.id.isEmpty())
+        return;
+    QStringList args;
+    if (p.port > 0 && p.port != 22)
+        args << QStringLiteral("-p") << QString::number(p.port);
+    if (!p.keyPath.isEmpty() && !p.keyPath.endsWith(QStringLiteral(".ppk"), Qt::CaseInsensitive))
+        args << QStringLiteral("-i") << QDir::toNativeSeparators(p.keyPath);
+    args << QStringLiteral("-t") << (p.user.isEmpty() ? p.host : p.user + u'@' + p.host);
+    // Сразу в текущую папку
+    if (m_loc.inner != u"/")
+        args << QStringLiteral("cd '%1' && exec $SHELL -l").arg(QString(m_loc.inner).replace(u'\'', QStringLiteral("'\\''")));
+    if (!m_terminal)
+        openTerminal(m_lastShell, false); // создаёт панель
+    m_terminal->show();
+    m_terminal->startSsh(QStringLiteral("SSH: ") + p.displayName(), args);
 }
 
 // ---------------------------------------------------------------- строка состояния
 
 QString FolderView::itemsText() const
 {
+    if (m_loc.isVirtual() && !m_searchActive) {
+        if (m_virtualModel->loading())
+            return L("Загрузка…");
+        if (!m_loadError.isEmpty())
+            return L("Ошибка: %1").arg(m_loadError);
+        QString kind = m_loc.kind == VLocation::Archive ? L("Архив") : VfsManager::instance()->rootTitle(m_loc);
+        if (m_session && !m_session->writable())
+            kind += L(" · только чтение");
+        return L("Элементов: %1").arg(humanCount(m_virtualModel->rowCount())) + QStringLiteral("   ·   ") + kind;
+    }
     const int count = m_searchActive ? m_searchModel->rowCount() : m_fsModel->rowCount(m_fsModel->index(m_currentPath));
-    return QStringLiteral("Элементов: %1").arg(humanCount(count));
+    return L("Элементов: %1").arg(humanCount(count));
 }
 
 QString FolderView::selectionText() const
@@ -875,21 +1683,52 @@ QString FolderView::selectionText() const
             onlyFiles = false;
             continue;
         }
-        total += i.model() == m_searchModel ? m_searchModel->fileSize(i.row()) : m_fsModel->size(i);
+        if (i.model() == m_searchModel)
+            total += m_searchModel->fileSize(i.row());
+        else if (i.model() == m_virtualModel)
+            total += m_virtualModel->entry(i.row()).size;
+        else
+            total += m_fsModel->size(i);
     }
     if (onlyFiles)
-        return QStringLiteral("Выбрано: %1 (%2)").arg(rows.size()).arg(QLocale::system().formattedDataSize(total));
-    return QStringLiteral("Выбрано: %1").arg(rows.size());
+        return L("Выбрано: %1 (%2)").arg(rows.size()).arg(QLocale::system().formattedDataSize(total));
+    return L("Выбрано: %1").arg(rows.size());
 }
 
 // ---------------------------------------------------------------- перетаскивание
 
+namespace {
+QStringList dropSources(const QMimeData *md)
+{
+    if (md->hasFormat(QString::fromLatin1(VirtualModel::kMime)))
+        return QString::fromUtf8(md->data(QString::fromLatin1(VirtualModel::kMime))).split(u'\n', Qt::SkipEmptyParts);
+    QStringList out;
+    for (const QUrl &u : md->urls()) {
+        if (u.isLocalFile())
+            out << u.toLocalFile();
+    }
+    return out;
+}
+} // namespace
+
 bool FolderView::handleDragMove(QDropEvent *e, const QString &target)
 {
-    const QMimeData *md = e->mimeData();
-    if (!md->hasUrls() || target.isEmpty()) {
+    const QStringList src = dropSources(e->mimeData());
+    if (src.isEmpty() || target.isEmpty()) {
         e->ignore();
         return false;
+    }
+    const VLocation tl = parseLocation(target);
+    if (tl.kind == VLocation::Archive) {
+        e->ignore(); // в архив не пишем
+        return false;
+    }
+    if (tl.kind == VLocation::Remote) {
+        VfsSession *s = VfsManager::instance()->existing(tl.root);
+        if (s && !s->writable()) {
+            e->ignore();
+            return false;
+        }
     }
     // По умолчанию — перемещение (в том числе между панелями), Ctrl — копирование.
     Qt::DropAction action = Qt::MoveAction;
@@ -898,18 +1737,16 @@ bool FolderView::handleDragMove(QDropEvent *e, const QString &target)
     if (!(e->possibleActions() & action))
         action = (e->possibleActions() & Qt::CopyAction) ? Qt::CopyAction : Qt::MoveAction;
 
-    const QString t = QFileInfo(target).absoluteFilePath();
+    const Qt::CaseSensitivity cs = tl.isVirtual() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    const QString t = tl.isVirtual() ? target : QFileInfo(target).absoluteFilePath();
     bool allSame = true;
-    for (const QUrl &u : md->urls()) {
-        const QString p = u.toLocalFile();
-        if (p.isEmpty())
-            continue;
-        const QFileInfo fi(p);
-        if (fi.absoluteFilePath().compare(t, Qt::CaseInsensitive) == 0) {
+    for (const QString &p : src) {
+        const QString abs = parseLocation(p).isVirtual() ? p : QFileInfo(p).absoluteFilePath();
+        if (abs.compare(t, cs) == 0) {
             e->ignore(); // папку в саму себя
             return false;
         }
-        if (fi.absolutePath().compare(t, Qt::CaseInsensitive) != 0)
+        if (parentPath(abs).compare(t, cs) != 0)
             allSame = false;
     }
     if (allSame && action == Qt::MoveAction) {
@@ -925,21 +1762,21 @@ void FolderView::handleDrop(QDropEvent *e, const QString &target)
 {
     if (!handleDragMove(e, target))
         return;
-    QStringList src;
-    for (const QUrl &u : e->mimeData()->urls()) {
-        const QString p = u.toLocalFile();
-        if (!p.isEmpty())
-            src << p;
-    }
+    const QStringList src = dropSources(e->mimeData());
     const bool move = e->dropAction() == Qt::MoveAction;
     // Источнику сообщаем «ничего не сделано», чтобы Qt/Проводник не удаляли файлы второй раз.
     e->setDropAction(Qt::IgnoreAction);
     e->accept();
     if (src.isEmpty())
         return;
-    QTimer::singleShot(0, this, [this, src, target, move] {
-        FileOps::copyOrMove(this, src, target, move);
-        emit filesChanged(src);
+    QPointer<FolderView> guard(this);
+    QTimer::singleShot(0, this, [guard, src, target, move] {
+        if (!guard)
+            return;
+        Transfers::copyOrMove(guard, src, target, move, [guard](const QStringList &touched) {
+            if (guard)
+                emit guard->filesChanged(touched);
+        });
     });
 }
 
@@ -988,7 +1825,7 @@ bool FolderView::eventFilter(QObject *obj, QEvent *e)
             }
             if (me->button() == Qt::MiddleButton) {
                 const QModelIndex idx = owner->indexAt(me->position().toPoint());
-                if (idx.isValid() && isDirAt(idx)) {
+                if (idx.isValid() && (isDirAt(idx) || (isArchiveFileName(pathAt(idx)) && !isVirtualItem(pathAt(idx))))) {
                     emit openInNewTab(pathAt(idx));
                     return true;
                 }
@@ -1023,7 +1860,7 @@ bool FolderView::eventFilter(QObject *obj, QEvent *e)
             } else {
                 handleDragMove(de, target);
                 // Вход принимаем всегда, иначе не придут события над вложенными папками.
-                if (e->type() == QEvent::DragEnter && de->mimeData()->hasUrls())
+                if (e->type() == QEvent::DragEnter && (de->mimeData()->hasUrls() || de->mimeData()->hasFormat(QString::fromLatin1(VirtualModel::kMime))))
                     de->accept();
             }
             return true;

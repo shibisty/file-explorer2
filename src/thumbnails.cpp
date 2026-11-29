@@ -1,5 +1,6 @@
 #include "thumbnails.h"
 
+#include "i18n.h"
 #include "searchmodel.h"
 
 #include <QAbstractItemView>
@@ -110,10 +111,10 @@ QVariant FsModel::headerData(int section, Qt::Orientation orientation, int role)
 {
     if (orientation == Qt::Horizontal && role == Qt::DisplayRole) {
         switch (section) {
-        case 0: return QStringLiteral("Имя");
-        case 1: return QStringLiteral("Размер");
-        case 2: return QStringLiteral("Тип");
-        case 3: return QStringLiteral("Дата изменения");
+        case 0: return L("Имя");
+        case 1: return L("Размер");
+        case 2: return L("Тип");
+        case 3: return L("Дата изменения");
         }
     }
     return QFileSystemModel::headerData(section, orientation, role);

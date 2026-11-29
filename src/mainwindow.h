@@ -33,6 +33,11 @@ private:
     void buildActions();
     void buildUi();
     void populateQuickAccess();
+    void addConnection();
+    void showSidebarMenu(const QPoint &pos);
+    void openSettings();
+    void openBrowser(const QString &url = QString());
+    void restartApp();
     void restoreSession(const QString &startPath);
     void saveSession();
 
@@ -90,7 +95,14 @@ private:
     QAction *m_actDelete = nullptr;
     QAction *m_actDeletePermanent = nullptr;
     QAction *m_actProperties = nullptr;
-    QAction *m_actShowHidden = nullptr;
+    QAction *m_actSearchArchives = nullptr;
+    QAction *m_actConnect = nullptr;
+    QAction *m_actTerminal = nullptr;
+    QAction *m_actSettings = nullptr;
+    QAction *m_actBrowser = nullptr;
+    QAction *m_sshAction = nullptr;
+    QToolButton *m_terminalBtn = nullptr;
+    bool m_restarting = false;
     QAction *m_actRecursive = nullptr;
     QAction *m_actCaseSensitive = nullptr;
     QAction *m_actHelp = nullptr;

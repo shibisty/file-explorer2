@@ -10,7 +10,8 @@ struct SearchOptions
 {
     bool recursive = true;      // искать во вложенных папках
     bool caseSensitive = false; // учитывать регистр
-    bool includeHidden = false; // скрытые файлы и папки
+    bool includeHidden = true;  // скрытые файлы и папки
+    bool searchArchives = true; // заглядывать внутрь архивов
 };
 
 // Разобранный поисковый запрос.

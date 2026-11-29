@@ -10,6 +10,9 @@ cmake --build build || exit /b 1
 
 if not exist dist mkdir dist
 copy /y build\explorer2.exe dist\ >nul
-windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw dist\explorer2.exe || exit /b 1
+copy /y build\WebView2Loader.dll dist\ >nul
+rem DLLs for SFTP (libssh2 + OpenSSL), copied by CMake next to the exe
+for %%f in (build\libssh2*.dll build\libcrypto-3-x64.dll build\libssl-3-x64.dll build\zlib1.dll) do if exist "%%f" copy /y "%%f" dist\ >nul
+windeployqt --release --no-system-d3d-compiler --no-opengl-sw dist\explorer2.exe || exit /b 1
 echo.
 echo Done: %~dp0dist\explorer2.exe

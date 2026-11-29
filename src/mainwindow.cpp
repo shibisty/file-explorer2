@@ -1,8 +1,14 @@
 #include "mainwindow.h"
 
 #include "addressbar.h"
+#include "browserview.h"
+#include "connections.h"
 #include "folderview.h"
+#include "i18n.h"
+#include "iconcache.h"
 #include "pane.h"
+#include "settingspage.h"
+#include "vfsmanager.h"
 #include "thumbnails.h"
 #include "uiutil.h"
 
@@ -17,6 +23,7 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
+#include <QProcess>
 #include <QProgressBar>
 #include <QSet>
 #include <QSettings>
@@ -42,6 +49,13 @@ MainWindow::MainWindow(const QString &startPath, QWidget *parent)
     m_dirModel->setIconProvider(&iconProvider);
     m_dirModel->setRootPath(QString());
     m_thumbs = new ThumbnailCache(this);
+    VfsManager::instance()->setUiParent(this);
+    // Загрузки браузера — в открытую папку активной панели
+    Browser::setDownloadDirProvider([this]() -> QString {
+        if (!m_active || parseLocation(m_active->currentPath()).isVirtual())
+            return QString();
+        return m_active->currentPath();
+    });
 
     buildActions();
     buildUi();
@@ -65,7 +79,6 @@ MainWindow::~MainWindow() = default;
 
 void MainWindow::buildActions()
 {
-    const QColor fg = palette().color(QPalette::WindowText);
     const QColor folderColor(0xE8, 0xB3, 0x3A);
     const auto make = [this](const QIcon &icon, const QString &text, const QKeySequence &key, auto slot) {
         auto *a = new QAction(icon, text, this);
@@ -84,88 +97,77 @@ void MainWindow::buildActions()
 
     // Навигация — на уровне окна, действует на активную вкладку
     QList<QAction *> windowActions;
-    windowActions << make(QIcon(), QStringLiteral("Назад"), QKeySequence(Qt::ALT | Qt::Key_Left), onActive(&FolderView::goBack));
+    windowActions << make(QIcon(), L("Назад"), QKeySequence(Qt::ALT | Qt::Key_Left), onActive(&FolderView::goBack));
     windowActions.last()->setShortcuts({QKeySequence(Qt::ALT | Qt::Key_Left), QKeySequence::Back});
-    windowActions << make(QIcon(), QStringLiteral("Вперёд"), QKeySequence(Qt::ALT | Qt::Key_Right), onActive(&FolderView::goForward));
-    windowActions << make(QIcon(), QStringLiteral("Вверх"), QKeySequence(Qt::ALT | Qt::Key_Up), onActive(&FolderView::goUp));
-    windowActions << make(QIcon(), QStringLiteral("Обновить"), QKeySequence::Refresh, onActive(&FolderView::refresh));
-    windowActions << make(QIcon(), QStringLiteral("Поиск"), QKeySequence::Find, onActive(&FolderView::focusSearch));
+    windowActions << make(QIcon(), L("Вперёд"), QKeySequence(Qt::ALT | Qt::Key_Right), onActive(&FolderView::goForward));
+    windowActions << make(QIcon(), L("Вверх"), QKeySequence(Qt::ALT | Qt::Key_Up), onActive(&FolderView::goUp));
+    windowActions << make(QIcon(), L("Обновить"), QKeySequence::Refresh, onActive(&FolderView::refresh));
+    windowActions << make(QIcon(), L("Поиск"), QKeySequence::Find, onActive(&FolderView::focusSearch));
     windowActions.last()->setShortcuts({QKeySequence::Find, QKeySequence(Qt::Key_F3), QKeySequence(Qt::CTRL | Qt::Key_E)});
-    windowActions << make(QIcon(), QStringLiteral("Адрес"), QKeySequence(Qt::CTRL | Qt::Key_L), onActive(&FolderView::editAddress));
+    windowActions << make(QIcon(), L("Адрес"), QKeySequence(Qt::CTRL | Qt::Key_L), onActive(&FolderView::editAddress));
     windowActions.last()->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_L), QKeySequence(Qt::ALT | Qt::Key_D), QKeySequence(Qt::Key_F4)});
-    windowActions << make(QIcon(), QStringLiteral("Копировать путь"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C),
+    windowActions << make(QIcon(), L("Копировать путь"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C),
                           onActive(&FolderView::copyPathToClipboard));
 
     // Вкладки
-    windowActions << make(QIcon(), QStringLiteral("Новая вкладка"), QKeySequence(Qt::CTRL | Qt::Key_T), [this] {
+    windowActions << make(QIcon(), L("Новая вкладка"), QKeySequence(Qt::CTRL | Qt::Key_T), [this] {
         if (Pane *p = paneOf(m_active))
             p->addTab(m_active->currentPath(), true, int(m_active->viewMode()));
     });
-    windowActions << make(QIcon(), QStringLiteral("Закрыть вкладку"), QKeySequence(Qt::CTRL | Qt::Key_W), [this] {
+    windowActions << make(QIcon(), L("Закрыть вкладку"), QKeySequence(Qt::CTRL | Qt::Key_W), [this] {
         if (Pane *p = paneOf(m_active))
             p->closeCurrentTab();
     });
-    windowActions << make(QIcon(), QStringLiteral("Следующая вкладка"), QKeySequence(Qt::CTRL | Qt::Key_Tab), [this] {
+    windowActions << make(QIcon(), L("Следующая вкладка"), QKeySequence(Qt::CTRL | Qt::Key_Tab), [this] {
         if (Pane *p = paneOf(m_active))
             p->nextTab(1);
     });
-    windowActions << make(QIcon(), QStringLiteral("Предыдущая вкладка"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), [this] {
+    windowActions << make(QIcon(), L("Предыдущая вкладка"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), [this] {
         if (Pane *p = paneOf(m_active))
             p->nextTab(-1);
     });
-    windowActions << make(QIcon(), QStringLiteral("Следующая панель"), QKeySequence(Qt::Key_F6), [this] { focusNextPane(1); });
-    windowActions << make(QIcon(), QStringLiteral("Предыдущая панель"), QKeySequence(Qt::SHIFT | Qt::Key_F6), [this] { focusNextPane(-1); });
+    windowActions << make(QIcon(), L("Следующая панель"), QKeySequence(Qt::Key_F6), [this] { focusNextPane(1); });
+    windowActions << make(QIcon(), L("Предыдущая панель"), QKeySequence(Qt::SHIFT | Qt::Key_F6), [this] { focusNextPane(-1); });
     addActions(windowActions);
 
     // Команды над файлами: работают, только когда фокус в списке файлов
-    m_actNewFolder = make(glyphIcon(0xE8F4, QStyle::SP_FileDialogNewFolder, fg, folderColor), QStringLiteral("Создать папку"),
+    m_actNewFolder = make(glyphIcon(0xE8F4, QStyle::SP_FileDialogNewFolder, folderColor), L("Создать папку"),
                           QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), onActive(&FolderView::newFolder));
     addAction(m_actNewFolder);
-    m_actCut = make(glyphIcon(0xE8C6, QStyle::SP_DialogDiscardButton, fg), QStringLiteral("Вырезать"), QKeySequence::Cut,
+    m_actCut = make(glyphIcon(0xE8C6, QStyle::SP_DialogDiscardButton), L("Вырезать"), QKeySequence::Cut,
                     [this] { if (m_active) m_active->copySelected(true); });
-    m_actCopy = make(glyphIcon(0xE8C8, QStyle::SP_FileIcon, fg), QStringLiteral("Копировать"), QKeySequence::Copy,
+    m_actCopy = make(glyphIcon(0xE8C8, QStyle::SP_FileIcon), L("Копировать"), QKeySequence::Copy,
                      [this] { if (m_active) m_active->copySelected(false); });
-    m_actPaste = make(glyphIcon(0xE77F, QStyle::SP_DialogSaveButton, fg), QStringLiteral("Вставить"), QKeySequence::Paste,
+    m_actPaste = make(glyphIcon(0xE77F, QStyle::SP_DialogSaveButton), L("Вставить"), QKeySequence::Paste,
                       onActive(&FolderView::paste));
-    m_actRename = make(glyphIcon(0xE8AC, QStyle::SP_FileDialogContentsView, fg), QStringLiteral("Переименовать"),
+    m_actRename = make(glyphIcon(0xE8AC, QStyle::SP_FileDialogContentsView), L("Переименовать"),
                        QKeySequence(Qt::Key_F2), onActive(&FolderView::renameSelected));
-    m_actDelete = make(glyphIcon(0xE74D, QStyle::SP_TrashIcon, fg), QStringLiteral("Удалить"), QKeySequence::Delete,
+    m_actDelete = make(glyphIcon(0xE74D, QStyle::SP_TrashIcon), L("Удалить"), QKeySequence::Delete,
                        [this] { if (m_active) m_active->deleteSelected(false); });
-    m_actDeletePermanent = make(QIcon(), QStringLiteral("Удалить без корзины"), QKeySequence(Qt::SHIFT | Qt::Key_Delete),
+    m_actDeletePermanent = make(QIcon(), L("Удалить без корзины"), QKeySequence(Qt::SHIFT | Qt::Key_Delete),
                                 [this] { if (m_active) m_active->deleteSelected(true); });
-    m_actProperties = make(glyphIcon(0xE946, QStyle::SP_MessageBoxInformation, fg), QStringLiteral("Свойства"),
+    m_actProperties = make(glyphIcon(0xE946, QStyle::SP_MessageBoxInformation), L("Свойства"),
                            QKeySequence(Qt::ALT | Qt::Key_Return), onActive(&FolderView::showProperties));
     m_fileActions = {m_actCut, m_actCopy, m_actPaste, m_actRename, m_actDelete, m_actDeletePermanent, m_actProperties};
     for (QAction *a : std::as_const(m_fileActions))
         a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
 
     // Общие настройки
-    m_actShowHidden = new QAction(glyphIcon(0xE890, QStyle::SP_FileDialogInfoView, fg), QStringLiteral("Скрытые элементы"), this);
-    m_actShowHidden->setCheckable(true);
-    m_actShowHidden->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
-    connect(m_actShowHidden, &QAction::toggled, this, [this](bool on) {
-        QDir::Filters df = QDir::Dirs | QDir::NoDotAndDotDot | QDir::Drives;
-        if (on)
-            df |= QDir::Hidden;
-        m_dirModel->setFilter(df);
-        for (Pane *p : std::as_const(m_panes)) {
-            for (FolderView *v : p->views())
-                v->setShowHidden(on);
-        }
-        pushSearchOptions();
-    });
-    addAction(m_actShowHidden);
+    m_actSearchArchives = new QAction(L("Искать внутри архивов"), this);
+    m_actSearchArchives->setCheckable(true);
+    m_actSearchArchives->setChecked(true);
+    connect(m_actSearchArchives, &QAction::toggled, this, &MainWindow::pushSearchOptions);
 
-    m_actRecursive = new QAction(QStringLiteral("Искать во вложенных папках"), this);
+    m_actRecursive = new QAction(L("Искать во вложенных папках"), this);
     m_actRecursive->setCheckable(true);
     m_actRecursive->setChecked(true);
     connect(m_actRecursive, &QAction::toggled, this, &MainWindow::pushSearchOptions);
 
-    m_actCaseSensitive = new QAction(QStringLiteral("Учитывать регистр"), this);
+    m_actCaseSensitive = new QAction(L("Учитывать регистр"), this);
     m_actCaseSensitive->setCheckable(true);
     connect(m_actCaseSensitive, &QAction::toggled, this, &MainWindow::pushSearchOptions);
 
-    m_actHelp = new QAction(QStringLiteral("Синтаксис поиска…"), this);
+    m_actHelp = new QAction(L("Синтаксис поиска…"), this);
     m_actHelp->setData(QStringLiteral("help"));
     m_actHelp->setShortcut(QKeySequence::HelpContents);
     connect(m_actHelp, &QAction::triggered, this, &MainWindow::showSearchHelp);
@@ -181,7 +183,7 @@ void MainWindow::buildActions()
         {"Огромные значки", FolderView::ExtraLargeIcons, 0xE91B, QStyle::SP_FileDialogContentsView, 1},
     };
     for (const auto &v : views) {
-        auto *a = new QAction(glyphIcon(v.glyph, v.fb, fg), QString::fromUtf8(v.text), this);
+        auto *a = new QAction(glyphIcon(v.glyph, v.fb), L(v.text), this);
         a->setCheckable(true);
         a->setData(int(v.mode));
         a->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key(Qt::Key_0 + v.key)));
@@ -196,10 +198,10 @@ void MainWindow::buildActions()
     addActions(m_viewActions);
 
     // Панели
-    m_actSplit = make(glyphIcon(0xE8A9, QStyle::SP_TitleBarNormalButton, fg), QStringLiteral("Разделить"),
+    m_actSplit = make(glyphIcon(0xE8A9, QStyle::SP_TitleBarNormalButton), L("Разделить"),
                       QKeySequence(Qt::CTRL | Qt::Key_Backslash), [this] { addPane(); });
-    m_actSplit->setToolTip(QStringLiteral("Добавить панель (до 4), Ctrl+\\"));
-    m_actClosePane = make(QIcon(), QStringLiteral("Закрыть панель"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W),
+    m_actSplit->setToolTip(L("Добавить панель (до 4), Ctrl+\\"));
+    m_actClosePane = make(QIcon(), L("Закрыть панель"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W),
                           [this] { removePane(paneOf(m_active)); });
     addActions({m_actSplit, m_actClosePane});
 
@@ -213,7 +215,7 @@ void MainWindow::buildActions()
     };
     int n = 1;
     for (const auto &l : layouts) {
-        auto *a = new QAction(QString::fromUtf8(l.text), this);
+        auto *a = new QAction(L(l.text), this);
         a->setCheckable(true);
         a->setData(int(l.layout));
         a->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key(Qt::Key_0 + n++)));
@@ -223,15 +225,29 @@ void MainWindow::buildActions()
         connect(a, &QAction::triggered, this, [this, layout] { applyLayout(layout); });
     }
     addActions(m_layoutActions);
+
+    // Подключения, терминал, настройки
+    m_actConnect = make(glyphIcon(0xE836, QStyle::SP_DriveNetIcon), L("Подключение"), QKeySequence(), [this] { addConnection(); });
+    m_actConnect->setToolTip(L("Добавить подключение: FTP, SFTP/SSH, облака, GitHub/GitLab/Bitbucket"));
+    m_actTerminal = make(glyphIcon(0xE756, QStyle::SP_ComputerIcon), L("Терминал"), QKeySequence(Qt::CTRL | Qt::Key_QuoteLeft), [this] {
+        if (m_active)
+            m_active->toggleTerminal();
+    });
+    m_actSettings = make(glyphIcon(0xE713, QStyle::SP_FileDialogDetailedView), L("Настройки"), QKeySequence(Qt::CTRL | Qt::Key_Comma),
+                         [this] { openSettings(); });
+    m_actBrowser = make(glyphIcon(0xE774, QStyle::SP_DriveNetIcon), L("Браузер"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B),
+                        [this] { openBrowser(); });
+    m_actBrowser->setToolTip(L("Вкладка встроенного браузера (Ctrl+Shift+B)"));
+    addActions({m_actTerminal, m_actSettings, m_actBrowser});
 }
 
 void MainWindow::buildUi()
 {
-    setWindowTitle(QStringLiteral("Проводник"));
+    setWindowTitle(L("Проводник"));
     resize(1280, 800);
 
     // Командная панель, как в Windows 11
-    auto *cmd = new QToolBar(QStringLiteral("Команды"), this);
+    auto *cmd = new QToolBar(L("Команды"), this);
     cmd->setObjectName(QStringLiteral("commandBar"));
     cmd->setMovable(false);
     cmd->setFloatable(false);
@@ -249,15 +265,13 @@ void MainWindow::buildUi()
     cmd->addSeparator();
 
     auto *viewBtn = new QToolButton(cmd);
-    viewBtn->setText(QStringLiteral("Вид"));
+    viewBtn->setText(L("Вид"));
     viewBtn->setIcon(m_viewActions.first()->icon());
     viewBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     viewBtn->setPopupMode(QToolButton::InstantPopup);
     viewBtn->setAutoRaise(true);
     auto *viewMenu = new QMenu(viewBtn);
     viewMenu->addActions(m_viewActions);
-    viewMenu->addSeparator();
-    viewMenu->addAction(m_actShowHidden);
     viewBtn->setMenu(viewMenu);
     cmd->addWidget(viewBtn);
 
@@ -274,12 +288,43 @@ void MainWindow::buildUi()
     paneBtn->setMenu(paneMenu);
     cmd->addWidget(paneBtn);
 
-    cmd->addAction(m_actShowHidden);
-    withText(m_actShowHidden);
+    m_terminalBtn = new QToolButton(cmd);
+    m_terminalBtn->setDefaultAction(m_actTerminal);
+    m_terminalBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_terminalBtn->setPopupMode(QToolButton::MenuButtonPopup);
+    m_terminalBtn->setAutoRaise(true);
+    auto *termMenu = new QMenu(m_terminalBtn);
+#ifdef Q_OS_WIN
+    const struct { TerminalPanel::Shell s; bool admin; } shells[] = {
+        {TerminalPanel::Cmd, false}, {TerminalPanel::PowerShell, false}, {TerminalPanel::Cmd, true}, {TerminalPanel::PowerShell, true}};
+#else
+    const struct { TerminalPanel::Shell s; bool admin; } shells[] = {{TerminalPanel::Bash, false}};
+#endif
+    for (const auto &sh : shells) {
+        QAction *a = termMenu->addAction(TerminalPanel::shellName(sh.s, sh.admin), this, [this, sh] {
+            if (m_active)
+                m_active->openTerminal(sh.s, sh.admin);
+        });
+        if (sh.admin)
+            a->setIcon(style()->standardIcon(QStyle::SP_VistaShield));
+    }
+    m_sshAction = termMenu->addAction(L("SSH-терминал этого подключения"), this, [this] {
+        if (m_active)
+            m_active->openSshTerminal();
+    });
+    m_terminalBtn->setMenu(termMenu);
+    connect(termMenu, &QMenu::aboutToShow, this, [this] { m_sshAction->setVisible(m_active && m_active->canOpenSsh()); });
+    cmd->addWidget(m_terminalBtn);
+    cmd->addAction(m_actBrowser);
+    withText(m_actBrowser);
+    cmd->addAction(m_actConnect);
+    withText(m_actConnect);
     auto *spacer = new QWidget(cmd);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     cmd->addWidget(spacer);
     cmd->addAction(m_actProperties);
+    cmd->addAction(m_actSettings);
+    withText(m_actSettings);
     addToolBar(Qt::TopToolBarArea, cmd);
 
     // Левая панель навигации
@@ -291,12 +336,27 @@ void MainWindow::buildUi()
     m_quickAccess->setFrameShape(QFrame::NoFrame);
     m_quickAccess->setIndentation(8);
     m_quickAccess->setFocusPolicy(Qt::NoFocus);
+    m_quickAccess->setContextMenuPolicy(Qt::CustomContextMenu);
     populateQuickAccess();
+    connect(ConnectionStore::instance(), &ConnectionStore::changed, this, &MainWindow::populateQuickAccess);
     connect(m_quickAccess, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *it) {
+        const QString conn = it->data(0, Qt::UserRole + 1).toString();
+        if (conn == u"+") {
+            addConnection();
+            return;
+        }
+        if (!conn.isEmpty()) {
+            if (m_active) {
+                m_active->openConnection(conn);
+                m_active->focusView();
+            }
+            return;
+        }
         const QVariant v = it->data(0, Qt::UserRole);
         if (v.isValid())
             navigateActive(v.toString());
     });
+    connect(m_quickAccess, &QWidget::customContextMenuRequested, this, &MainWindow::showSidebarMenu);
 
     m_dirTree = new QTreeView(left);
     m_dirTree->setModel(m_dirModel);
@@ -309,7 +369,7 @@ void MainWindow::buildUi()
     m_dirTree->setFocusPolicy(Qt::NoFocus); // фокус остаётся в активной вкладке
     for (int c = 1; c < m_dirModel->columnCount(); ++c)
         m_dirTree->hideColumn(c);
-    m_dirModel->setFilter(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Drives);
+    m_dirModel->setFilter(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Drives | QDir::Hidden | QDir::System);
     connect(m_dirTree, &QTreeView::clicked, this, [this](const QModelIndex &i) { navigateActive(m_dirModel->filePath(i)); });
     left->setStretchFactor(1, 1);
     left->setSizes({230, 500});
@@ -341,7 +401,7 @@ void MainWindow::buildUi()
     m_searchProgress->setTextVisible(false);
     m_searchProgress->hide();
     m_stopSearchBtn = new QToolButton(this);
-    m_stopSearchBtn->setText(QStringLiteral("Стоп"));
+    m_stopSearchBtn->setText(L("Стоп"));
     m_stopSearchBtn->setAutoRaise(true);
     m_stopSearchBtn->hide();
     connect(m_stopSearchBtn, &QToolButton::clicked, this, [this] {
@@ -357,8 +417,9 @@ void MainWindow::buildUi()
 
 void MainWindow::populateQuickAccess()
 {
+    m_quickAccess->clear();
     QFileIconProvider icons;
-    auto *quick = new QTreeWidgetItem(m_quickAccess, {QStringLiteral("Быстрый доступ")});
+    auto *quick = new QTreeWidgetItem(m_quickAccess, {L("Быстрый доступ")});
     quick->setFlags(Qt::ItemIsEnabled);
     QFont bold = quick->font(0);
     bold.setBold(true);
@@ -379,14 +440,14 @@ void MainWindow::populateQuickAccess()
         if (path.isEmpty() || seen.contains(path) || !QFileInfo(path).isDir())
             continue;
         seen.insert(path);
-        auto *it = new QTreeWidgetItem(quick, {QString::fromUtf8(p.name)});
+        auto *it = new QTreeWidgetItem(quick, {L(p.name)});
         it->setIcon(0, icons.icon(QFileInfo(path)));
         it->setData(0, Qt::UserRole, path);
         it->setToolTip(0, QDir::toNativeSeparators(path));
     }
 
 #ifdef Q_OS_WIN
-    auto *pc = new QTreeWidgetItem(m_quickAccess, {QStringLiteral("Этот компьютер")});
+    auto *pc = new QTreeWidgetItem(m_quickAccess, {L("Этот компьютер")});
     pc->setIcon(0, icons.icon(QFileIconProvider::Computer));
     pc->setData(0, Qt::UserRole, QString());
     pc->setFont(0, bold);
@@ -397,7 +458,130 @@ void MainWindow::populateQuickAccess()
         it->setData(0, Qt::UserRole, path);
     }
 #endif
+
+    // Подключения: FTP, SFTP/SSH, облака, git-хостинги
+    auto *conns = new QTreeWidgetItem(m_quickAccess, {L("Подключения")});
+    conns->setFlags(Qt::ItemIsEnabled);
+    conns->setFont(0, bold);
+    for (const ConnectionProfile &p : ConnectionStore::instance()->all()) {
+        auto *it = new QTreeWidgetItem(conns, {p.displayName()});
+        it->setIcon(0, IconCache::iconForScheme(p.type));
+        it->setData(0, Qt::UserRole + 1, p.id);
+        QString typeName = p.type;
+        for (const ConnectionType &t : connectionTypes()) {
+            if (t.id == p.type)
+                typeName = t.name;
+        }
+        it->setToolTip(0, typeName + (p.host.isEmpty() ? QString() : QStringLiteral(" · ") + p.host));
+    }
+    auto *add = new QTreeWidgetItem(conns, {L("Добавить подключение…")});
+    add->setIcon(0, glyphIcon(0xE710, QStyle::SP_FileDialogNewFolder));
+    add->setData(0, Qt::UserRole + 1, QStringLiteral("+"));
     m_quickAccess->expandAll();
+}
+
+void MainWindow::addConnection()
+{
+    ConnectionDialog dlg(ConnectionProfile(), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const ConnectionProfile p = dlg.profile();
+    ConnectionStore::instance()->put(p);
+    if (m_active) {
+        m_active->openConnection(p.id);
+        m_active->focusView();
+    }
+}
+
+void MainWindow::showSidebarMenu(const QPoint &pos)
+{
+    QTreeWidgetItem *it = m_quickAccess->itemAt(pos);
+    if (!it)
+        return;
+    const QString conn = it->data(0, Qt::UserRole + 1).toString();
+    QMenu menu(this);
+    if (!conn.isEmpty() && conn != u"+") {
+        const ConnectionProfile p = ConnectionStore::instance()->get(conn);
+        menu.addAction(L("Открыть"), this, [this, conn] {
+            if (m_active)
+                m_active->openConnection(conn);
+        });
+        menu.addAction(L("Открыть в новой вкладке"), this, [this, conn] {
+            if (Pane *pane = paneOf(m_active)) {
+                FolderView *v = pane->addTab(m_active->currentPath(), true, int(m_active->viewMode()));
+                v->openConnection(conn);
+            }
+        });
+        if (p.type == u"sftp") {
+            menu.addAction(L("SSH-терминал"), this, [this, conn] {
+                if (!m_active)
+                    return;
+                m_active->openConnection(conn);
+                QTimer::singleShot(1500, this, [this] {
+                    if (m_active && m_active->canOpenSsh())
+                        m_active->openSshTerminal();
+                });
+            });
+        }
+        menu.addSeparator();
+        menu.addAction(L("Изменить…"), this, [this, conn] {
+            ConnectionDialog dlg(ConnectionStore::instance()->get(conn), this);
+            if (dlg.exec() == QDialog::Accepted) {
+                VfsManager::instance()->close(dlg.profile().type + QStringLiteral("://") + conn);
+                ConnectionStore::instance()->put(dlg.profile());
+            }
+        });
+        menu.addAction(L("Отключиться"), this, [conn, p] {
+            VfsManager::instance()->close(p.type + QStringLiteral("://") + conn);
+        });
+        menu.addAction(L("Удалить подключение"), this, [this, conn, p] {
+            if (QMessageBox::question(this, L("Подключения"), L("Удалить подключение «%1»?").arg(p.displayName())) == QMessageBox::Yes) {
+                VfsManager::instance()->close(p.type + QStringLiteral("://") + conn);
+                ConnectionStore::instance()->remove(conn);
+            }
+        });
+    } else if (conn == u"+" || it->text(0) == L("Подключения")) {
+        menu.addAction(L("Добавить подключение…"), this, [this] { addConnection(); });
+    } else {
+        const QString path = it->data(0, Qt::UserRole).toString();
+        if (path.isNull())
+            return;
+        menu.addAction(L("Открыть"), this, [this, path] { navigateActive(path); });
+        menu.addAction(L("Открыть в новой вкладке"), this, [this, path] {
+            if (Pane *pane = paneOf(m_active))
+                pane->addTab(path, true, int(m_active->viewMode()));
+        });
+    }
+    menu.exec(m_quickAccess->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::openSettings()
+{
+    Pane *pane = paneOf(m_active);
+    if (!pane && !m_panes.isEmpty())
+        pane = m_panes.first();
+    if (!pane)
+        return;
+    auto *page = new SettingsPage;
+    connect(page, &SettingsPage::restartRequested, this, &MainWindow::restartApp);
+    pane->addWidgetTab(page, L("Настройки"), glyphIcon(0xE713, QStyle::SP_FileDialogDetailedView));
+}
+
+void MainWindow::openBrowser(const QString &url)
+{
+    Pane *pane = paneOf(m_active);
+    if (!pane && !m_panes.isEmpty())
+        pane = m_panes.first();
+    if (pane)
+        pane->addBrowserTab(url);
+}
+
+void MainWindow::restartApp()
+{
+    saveSession();
+    m_restarting = true;
+    QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
+    close();
 }
 
 // ---------------------------------------------------------------- сессия
@@ -409,10 +593,9 @@ void MainWindow::restoreSession(const QString &startPath)
     m_mainSplitter->restoreState(s.value(QStringLiteral("navSplitter")).toByteArray());
     m_detailsHeader = s.value(QStringLiteral("detailsHeader")).toByteArray();
     m_resultsHeader = s.value(QStringLiteral("resultsHeader")).toByteArray();
-    m_actShowHidden->setChecked(s.value(QStringLiteral("showHidden"), false).toBool());
+    m_actSearchArchives->setChecked(s.value(QStringLiteral("searchArchives"), true).toBool());
     m_actRecursive->setChecked(s.value(QStringLiteral("searchRecursive"), true).toBool());
     m_actCaseSensitive->setChecked(s.value(QStringLiteral("searchCaseSensitive"), false).toBool());
-    emit m_actShowHidden->toggled(m_actShowHidden->isChecked());
     m_twoStacked = s.value(QStringLiteral("twoStacked"), false).toBool();
 
     const int paneCount = qMin(s.beginReadArray(QStringLiteral("panes")), kMaxPanes);
@@ -426,7 +609,7 @@ void MainWindow::restoreSession(const QString &startPath)
         Pane *pane = createPane();
         for (int k = 0; k < paths.size(); ++k) {
             QString p = paths[k] == QLatin1String(kThisPcKey) ? QString() : paths[k];
-            if (!p.isEmpty() && !QFileInfo(p).isDir())
+            if (!p.isEmpty() && !QFileInfo(p).isDir() && !parseLocation(p).isVirtual())
                 p = QDir::homePath();
             pane->addTab(p, true, modes.value(k, 0).toInt());
         }
@@ -437,11 +620,11 @@ void MainWindow::restoreSession(const QString &startPath)
     if (m_panes.isEmpty()) {
         Pane *pane = createPane();
         QString p = startPath;
-        if (p.isEmpty() || !QFileInfo(p).isDir())
+        if (p.isEmpty() || !(QFileInfo(p).isDir() || parseLocation(p).isVirtual()))
             p = QDir::homePath();
         pane->addTab(p, true, s.value(QStringLiteral("viewMode"), 0).toInt());
         currents << 0;
-    } else if (!startPath.isEmpty() && QFileInfo(startPath).isDir()) {
+    } else if (!startPath.isEmpty() && (QFileInfo(startPath).isDir() || parseLocation(startPath).isVirtual())) {
         currents.clear();
         for (Pane *p : std::as_const(m_panes))
             currents << p->currentIndex();
@@ -480,7 +663,7 @@ void MainWindow::saveSession()
         s.setValue(QStringLiteral("resultsHeader"), m_active->resultsHeaderState());
         s.setValue(QStringLiteral("viewMode"), int(m_active->viewMode()));
     }
-    s.setValue(QStringLiteral("showHidden"), m_actShowHidden->isChecked());
+    s.setValue(QStringLiteral("searchArchives"), m_actSearchArchives->isChecked());
     s.setValue(QStringLiteral("searchRecursive"), m_actRecursive->isChecked());
     s.setValue(QStringLiteral("searchCaseSensitive"), m_actCaseSensitive->isChecked());
     s.setValue(QStringLiteral("twoStacked"), m_twoStacked);
@@ -504,7 +687,9 @@ void MainWindow::saveSession()
 
 void MainWindow::closeEvent(QCloseEvent *e)
 {
-    saveSession();
+    if (!m_restarting)
+        saveSession();
+    VfsManager::instance()->closeAll();
     QMainWindow::closeEvent(e);
 }
 
@@ -516,6 +701,15 @@ Pane *MainWindow::createPane()
     auto *pane = new Pane(m_thumbs);
     connect(pane, &Pane::viewCreated, this, &MainWindow::wireView);
     connect(pane, &Pane::currentViewChanged, this, [this](FolderView *v) { setActive(v); });
+    connect(pane, &Pane::browserCreated, this, [this, pane](BrowserView *b) {
+        connect(b, &BrowserView::message, this, [this](const QString &t) { statusBar()->showMessage(t, 5000); });
+        connect(b, &BrowserView::settingsRequested, this, [this] { openSettings(); });
+        connect(b, &BrowserView::activated, this, [this, pane] {
+            // фокус в странице — активной становится её панель
+            if (paneOf(m_active) != pane && !pane->views().isEmpty())
+                setActive(pane->views().first());
+        });
+    });
     connect(pane, &Pane::lastTabCloseRequested, this, [this](Pane *p) {
         if (m_panes.size() > 1)
             removePane(p);
@@ -527,7 +721,7 @@ Pane *MainWindow::createPane()
 void MainWindow::addPane(const QString &path, bool afterActive)
 {
     if (m_panes.size() >= kMaxPanes) {
-        statusBar()->showMessage(QStringLiteral("Не больше четырёх панелей"), 3000);
+        statusBar()->showMessage(L("Не больше четырёх панелей"), 3000);
         return;
     }
     const QString p = !path.isNull() ? path : (m_active ? m_active->currentPath() : QDir::homePath());
@@ -640,12 +834,12 @@ Pane *MainWindow::paneOf(FolderView *v) const
 void MainWindow::wireView(FolderView *v)
 {
     v->addFileActions(m_fileActions);
-    v->setSearchMenuActions({m_actRecursive, m_actCaseSensitive, m_actShowHidden, m_actHelp});
-    v->setShowHidden(m_actShowHidden->isChecked());
+    v->setSearchMenuActions({m_actRecursive, m_actCaseSensitive, m_actSearchArchives, m_actHelp});
     SearchOptions opt;
     opt.recursive = m_actRecursive->isChecked();
     opt.caseSensitive = m_actCaseSensitive->isChecked();
-    opt.includeHidden = m_actShowHidden->isChecked();
+    opt.includeHidden = true;
+    opt.searchArchives = m_actSearchArchives->isChecked();
     v->setSearchOptions(opt);
     v->restoreHeaderState(m_detailsHeader, m_resultsHeader);
 
@@ -688,7 +882,7 @@ void MainWindow::updateWindow()
 {
     if (!m_active)
         return;
-    setWindowTitle(m_active->title() + QStringLiteral(" — Проводник"));
+    setWindowTitle(m_active->title() + L(" — Проводник"));
     syncTreeTo(m_active->inSearch() ? QString() : m_active->currentPath());
     updateStatus();
     updateActions();
@@ -758,7 +952,8 @@ void MainWindow::pushSearchOptions()
     SearchOptions opt;
     opt.recursive = m_actRecursive->isChecked();
     opt.caseSensitive = m_actCaseSensitive->isChecked();
-    opt.includeHidden = m_actShowHidden->isChecked();
+    opt.includeHidden = true;
+    opt.searchArchives = m_actSearchArchives->isChecked();
     for (Pane *p : std::as_const(m_panes)) {
         for (FolderView *v : p->views())
             v->setSearchOptions(opt);
@@ -767,7 +962,7 @@ void MainWindow::pushSearchOptions()
 
 void MainWindow::showSearchHelp()
 {
-    const QString html = QStringLiteral(
+    const QString ru = QStringLiteral(
         "<h3>Поиск в текущей папке</h3>"
         "<p>Поиск идёт по именам файлов и папок в открытой папке и во всех вложенных "
         "(отключается в меню ⋯). Условия через пробел объединяются по И.</p>"
@@ -787,10 +982,35 @@ void MainWindow::showSearchHelp()
         "<b>2024-01-01..2024-06-30</b>, <b>2023</b></td></tr>"
         "<tr><td><b>-tmp</b>, <b>-*.bak</b></td><td>исключить</td></tr>"
         "</table>"
+        "<p>Архивы (zip, 7z, rar, tar…) просматриваются как обычные папки.</p>"
         "<p>Пример: <b>*.jpg *.png size:&gt;2mb date:year -thumb</b></p>"
         "<p>Enter — искать сразу, Esc — закрыть результаты. Ctrl+F, F3 — перейти к поиску.</p>");
+    const QString en = QStringLiteral(
+        "<h3>Search in the current folder</h3>"
+        "<p>Searches file and folder names in the open folder and all subfolders "
+        "(can be turned off in the ⋯ menu). Space-separated conditions are combined with AND.</p>"
+        "<table cellspacing='4'>"
+        "<tr><td><b>report</b></td><td>name contains “report” (case-insensitive)</td></tr>"
+        "<tr><td><b>\"my file\"</b></td><td>phrase with spaces</td></tr>"
+        "<tr><td><b>*.jpg</b></td><td>wildcard; <b>?</b> matches one character</td></tr>"
+        "<tr><td><b>*.jpg *.png</b></td><td>several masks — any of them (OR)</td></tr>"
+        "<tr><td><b>*.jpg;*.png</b></td><td>same as one word (also with |)</td></tr>"
+        "<tr><td><b>IMG_????.*</b></td><td>mask for the whole name</td></tr>"
+        "<tr><td><b>re:^IMG_\\d{4}</b></td><td>regular expression (or <b>/^IMG_\\d{4}/</b>)</td></tr>"
+        "<tr><td><b>ext:jpg,png</b></td><td>by extension</td></tr>"
+        "<tr><td><b>type:image</b></td><td>image, video, audio, doc, archive, code, exe, font, folder, file</td></tr>"
+        "<tr><td><b>size:&gt;10mb</b></td><td>&lt;, &gt;, &lt;=, &gt;=, range <b>1mb..50mb</b>; "
+        "empty, tiny, small, medium, large, huge</td></tr>"
+        "<tr><td><b>date:today</b></td><td>yesterday, week, month, year, <b>&gt;2025-01-01</b>, "
+        "<b>2024-01-01..2024-06-30</b>, <b>2023</b></td></tr>"
+        "<tr><td><b>-tmp</b>, <b>-*.bak</b></td><td>exclude</td></tr>"
+        "</table>"
+        "<p>Archives (zip, 7z, rar, tar…) are searched like ordinary folders.</p>"
+        "<p>Example: <b>*.jpg *.png size:&gt;2mb date:year -thumb</b></p>"
+        "<p>Enter — search now, Esc — close results. Ctrl+F, F3 — go to search.</p>");
+    const QString html = I18n::language() == Lang::En ? en : ru;
     QMessageBox box(this);
-    box.setWindowTitle(QStringLiteral("Синтаксис поиска"));
+    box.setWindowTitle(L("Синтаксис поиска"));
     box.setTextFormat(Qt::RichText);
     box.setText(html);
     box.exec();

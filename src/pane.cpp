@@ -1,7 +1,10 @@
 #include "pane.h"
 
+#include "browserview.h"
 #include "folderview.h"
+#include "i18n.h"
 #include "uiutil.h"
+#include "vfsmanager.h"
 
 #include <QDir>
 #include <QDropEvent>
@@ -42,11 +45,11 @@ Pane::Pane(ThumbnailCache *thumbs, QWidget *parent)
     });
 
     auto *plus = new QToolButton(m_tabs);
-    plus->setIcon(glyphIcon(0xE710, QStyle::SP_FileDialogNewFolder, palette().color(QPalette::WindowText)));
+    plus->setIcon(glyphIcon(0xE710, QStyle::SP_FileDialogNewFolder));
     plus->setText(QStringLiteral("+"));
     plus->setAutoRaise(true);
     plus->setFocusPolicy(Qt::NoFocus);
-    plus->setToolTip(QStringLiteral("Новая вкладка (Ctrl+T)"));
+    plus->setToolTip(L("Новая вкладка (Ctrl+T)"));
     connect(plus, &QToolButton::clicked, this, [this] {
         FolderView *c = current();
         addTab(c ? c->currentPath() : QDir::homePath(), true, c ? int(c->viewMode()) : -1);
@@ -64,6 +67,7 @@ FolderView *Pane::addTab(const QString &path, bool makeCurrent, int viewMode)
     emit viewCreated(v); // главное окно подключает действия и сигналы до первой навигации
     connect(v, &FolderView::pathChanged, this, [this, v] { updateTab(v); });
     connect(v, &FolderView::openInNewTab, this, [this, v](const QString &p) { addTab(p, false, int(v->viewMode())); });
+    connect(v, &FolderView::openWebRequested, this, [this](const QString &url, const QString &file) { addBrowserTab(url, true, file); });
 
     const int at = m_tabs->currentIndex() + 1;
     m_tabs->insertTab(at, v, QString());
@@ -84,8 +88,10 @@ FolderView *Pane::current() const
 QList<FolderView *> Pane::views() const
 {
     QList<FolderView *> out;
-    for (int i = 0; i < m_tabs->count(); ++i)
-        out << qobject_cast<FolderView *>(m_tabs->widget(i));
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        if (auto *v = qobject_cast<FolderView *>(m_tabs->widget(i)))
+            out << v;
+    }
     return out;
 }
 
@@ -104,8 +110,15 @@ void Pane::closeTab(int index)
     QWidget *w = m_tabs->widget(index);
     m_tabs->removeTab(index);
     w->deleteLater();
+    focusCurrent();
+}
+
+void Pane::focusCurrent()
+{
     if (FolderView *v = current())
         v->focusView();
+    else if (auto *b = qobject_cast<BrowserView *>(m_tabs->currentWidget()))
+        b->focusPage();
 }
 
 void Pane::closeCurrentTab()
@@ -118,8 +131,89 @@ void Pane::nextTab(int step)
     const int n = m_tabs->count();
     if (n > 1)
         m_tabs->setCurrentIndex((m_tabs->currentIndex() + step + n) % n);
-    if (FolderView *v = current())
-        v->focusView();
+    focusCurrent();
+}
+
+BrowserView *Pane::addBrowserTab(const QString &url, bool makeCurrent, const QString &boundFile)
+{
+    auto *b = new BrowserView(url);
+    if (!boundFile.isEmpty())
+        b->setBoundFile(boundFile);
+    adoptBrowser(b, makeCurrent);
+    return b;
+}
+
+void Pane::adoptBrowser(BrowserView *b, bool makeCurrent)
+{
+    emit browserCreated(b);
+    connect(b, &BrowserView::titleChanged, this, [this, b] { updateBrowserTab(b); });
+    connect(b, &BrowserView::iconChanged, this, [this, b] { updateBrowserTab(b); });
+    connect(b, &BrowserView::urlChanged, this, [this, b] { updateBrowserTab(b); });
+    connect(b, &BrowserView::closeRequested, this, [this, b] {
+        const int i = m_tabs->indexOf(b);
+        if (i >= 0)
+            closeTab(i);
+    });
+    connect(b, &BrowserView::newTabRequested, this, [this] { addBrowserTab(); });
+    connect(b, &BrowserView::nextTabRequested, this, [this](int step) { nextTab(step); });
+    connect(b, &BrowserView::newViewRequested, this, [this](BrowserView *nv) { adoptBrowser(nv, true); });
+
+    const int at = m_tabs->currentIndex() + 1;
+    m_tabs->insertTab(at, b, b->icon(), QString());
+    updateBrowserTab(b);
+    if (makeCurrent) {
+        m_tabs->setCurrentIndex(at);
+        QTimer::singleShot(0, b, [b] {
+            if (b->url().isEmpty() || b->url() == BrowserView::startPageUrl())
+                b->focusAddress();
+            else
+                b->focusPage();
+        });
+    }
+}
+
+QList<BrowserView *> Pane::browsers() const
+{
+    QList<BrowserView *> out;
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        if (auto *b = qobject_cast<BrowserView *>(m_tabs->widget(i)))
+            out << b;
+    }
+    return out;
+}
+
+void Pane::updateBrowserTab(BrowserView *b)
+{
+    const int i = m_tabs->indexOf(b);
+    if (i < 0)
+        return;
+    QString text = b->title();
+    if (text.size() > 28)
+        text = text.left(26) + QStringLiteral("…");
+    m_tabs->setTabText(i, text);
+    m_tabs->setTabToolTip(i, b->title() + QStringLiteral("\n") + b->url());
+    m_tabs->setTabIcon(i, b->icon());
+}
+
+int Pane::addWidgetTab(QWidget *w, const QString &title, const QIcon &icon)
+{
+    for (int i = 0; i < m_tabs->count(); ++i) {
+        if (m_tabs->widget(i)->objectName() == w->objectName() && !w->objectName().isEmpty()) {
+            // Такая вкладка уже есть — показываем её
+            w->deleteLater();
+            m_tabs->setCurrentIndex(i);
+            return i;
+        }
+    }
+    const int at = m_tabs->currentIndex() + 1;
+    m_tabs->insertTab(at, w, icon, title);
+    m_tabs->setCurrentIndex(at);
+    return at;
+}
+
+QWidget *Pane::currentWidget() const
+{
+    return m_tabs->currentWidget();
 }
 
 void Pane::setHighlighted(bool on)
@@ -137,26 +231,31 @@ void Pane::updateTab(FolderView *v)
     if (text.size() > 28)
         text = text.left(26) + QStringLiteral("…");
     m_tabs->setTabText(i, text);
-    m_tabs->setTabToolTip(i, v->currentPath().isEmpty() ? v->title() : QDir::toNativeSeparators(v->currentPath()));
-    static QFileIconProvider icons;
-    m_tabs->setTabIcon(i, v->currentPath().isEmpty() ? icons.icon(QFileIconProvider::Computer)
-                                                     : icons.icon(QFileInfo(v->currentPath())));
+    m_tabs->setTabToolTip(i, v->currentPath().isEmpty() ? v->title() : VfsManager::instance()->displayPath(v->currentPath()));
+    m_tabs->setTabIcon(i, v->icon());
 }
 
 void Pane::showTabMenu(const QPoint &pos)
 {
     const int i = m_tabs->tabBar()->tabAt(pos);
     QMenu menu(this);
-    menu.addAction(QStringLiteral("Новая вкладка\tCtrl+T"), this, [this] {
+    menu.addAction(L("Новая вкладка\tCtrl+T"), this, [this] {
         FolderView *c = current();
         addTab(c ? c->currentPath() : QDir::homePath());
     });
+    menu.addAction(L("Новая вкладка браузера"), this, [this] { addBrowserTab(); });
     if (i >= 0) {
-        auto *v = qobject_cast<FolderView *>(m_tabs->widget(i));
-        menu.addAction(QStringLiteral("Дублировать вкладку"), this, [this, v] { addTab(v->currentPath(), true, int(v->viewMode())); });
+        QWidget *w = m_tabs->widget(i);
+        if (auto *v = qobject_cast<FolderView *>(w))
+            menu.addAction(L("Дублировать вкладку"), this, [this, v] { addTab(v->currentPath(), true, int(v->viewMode())); });
+        if (auto *b = qobject_cast<BrowserView *>(w)) {
+            menu.addAction(L("Дублировать вкладку"), this, [this, b] { addBrowserTab(b->url(), true, b->boundFile()); });
+            menu.addAction(L("Обновить"), b, &BrowserView::reload);
+        }
+        auto *v = w;
         menu.addSeparator();
-        menu.addAction(QStringLiteral("Закрыть вкладку\tCtrl+W"), this, [this, v] { closeTab(m_tabs->indexOf(v)); });
-        menu.addAction(QStringLiteral("Закрыть другие вкладки"), this, [this, v] {
+        menu.addAction(L("Закрыть вкладку\tCtrl+W"), this, [this, v] { closeTab(m_tabs->indexOf(v)); });
+        menu.addAction(L("Закрыть другие вкладки"), this, [this, v] {
             for (int k = m_tabs->count() - 1; k >= 0; --k) {
                 if (m_tabs->widget(k) != v)
                     closeTab(k);
