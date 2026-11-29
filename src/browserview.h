@@ -45,6 +45,7 @@ public:
     void focusPage();
     void openDevTools();
     void reapplySettings(); // веб-приложения (виртуальные хосты) после смены настроек
+    void parkNative();      // перед переносом в другую панель/окно: окно страницы — во временного родителя
 
     // Файл, с которым работает страница (мост getFile/saveFile)
     void setBoundFile(const QString &path);

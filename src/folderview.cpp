@@ -15,11 +15,15 @@
 #include "vfsmanager.h"
 #include "virtualmodel.h"
 #include "webapps.h"
+#include "uiscale.h"
+#include "webserver.h"
+#include "whousesdialog.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDropEvent>
 #include <QFileDialog>
@@ -36,6 +40,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QScreen>
 #include <QSet>
@@ -44,6 +49,7 @@
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeView>
+#include <QChildEvent>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -66,7 +72,6 @@ QToolButton *navButton(QWidget *parent, const QIcon &icon, const QString &tip)
     b->setToolTip(tip);
     b->setAutoRaise(true);
     b->setFocusPolicy(Qt::NoFocus);
-    b->setIconSize(QSize(16, 16));
     return b;
 }
 
@@ -99,7 +104,7 @@ public:
 
     void exec(QMenu *menu, const QPoint &pos)
     {
-        menu->setStyleSheet(QStringLiteral("QMenu { menu-scrollable: 1; }"));
+        makeMenuScrollable(menu);
         fill(menu, false);
         const QSize sz = menu->sizeHint();
         const QScreen *screen = QGuiApplication::screenAt(pos);
@@ -324,11 +329,18 @@ void FolderView::buildUi()
         connect(v->selectionModel(), &QItemSelectionModel::selectionChanged, this, kick);
 
     setViewMode(Details);
+    connect(UiScale::notifier(), &UiScale::Notifier::changed, this, [this] { setViewMode(m_viewMode); });
 }
 
 void FolderView::addFileActions(const QList<QAction *> &actions)
 {
     m_viewStack->addActions(actions);
+}
+
+void FolderView::removeFileActions(const QList<QAction *> &actions)
+{
+    for (QAction *a : actions)
+        m_viewStack->removeAction(a);
 }
 
 void FolderView::setSearchMenuActions(const QList<QAction *> &actions)
@@ -722,7 +734,7 @@ void FolderView::setViewMode(ViewMode mode)
         m_iconView->setFlow(QListView::TopToBottom);
         m_iconView->setWrapping(true);
         m_iconView->setResizeMode(QListView::Adjust);
-        m_iconView->setIconSize(QSize(16, 16));
+        m_iconView->setIconSize(QSize(UiScale::current().listIcon, UiScale::current().listIcon));
         m_iconView->setGridSize(QSize());
         m_iconView->setSpacing(1);
         m_iconView->setWordWrap(false);
@@ -744,6 +756,13 @@ void FolderView::setViewMode(ViewMode mode)
         break;
     }
     }
+    // QListView::setViewMode/setMovement(Static) выключают перетаскивание и приём файлов
+    // (вместо переноса получалась рамка выделения) — возвращаем: значки не двигаются
+    // внутри вида, но файлы перетаскиваются в другие папки, вкладки и окна.
+    m_iconView->setDragEnabled(true);
+    m_iconView->setAcceptDrops(true);
+    m_iconView->viewport()->setAcceptDrops(true);
+    m_iconView->setDragDropMode(QAbstractItemView::DragDrop);
     updateViews();
 }
 
@@ -994,6 +1013,12 @@ void FolderView::openPath(const QString &path, bool isDir)
         emit openWebRequested(BrowserView::appUrlFor(*app, path), path);
         return;
     }
+    // Сама программа умеет показать файл (PDF, картинки, видео, звук, HTML, текст) — во вкладке;
+    // иначе, или если так задано в настройках, — программой, назначенной в системе
+    if (Browser::isSupported() && !Browser::runtimeVersion().isEmpty() && WebApps::shouldOpenInside(path)) {
+        emit openWebRequested(BrowserView::viewUrlFor(path), path);
+        return;
+    }
     FileOps::openPath(path);
 }
 
@@ -1235,6 +1260,61 @@ void FolderView::watchForNewItem()
 
 // ---------------------------------------------------------------- контекстное меню
 
+// «Кто использует файл?» — процессы, которые держат файл или папку
+void FolderView::showWhoUses(const QString &path)
+{
+    auto *dlg = new WhoUsesDialog(path, window());
+    connect(dlg, &WhoUsesDialog::openFolderRequested, this, [this](const QString &dir) { emit openInNewTab(dir); });
+    dlg->show();
+}
+
+// Подменю «Веб-сервер» для папки: запустить и открыть страницу, остановить, адрес
+QMenu *FolderView::webServerMenu(QWidget *parent, const QString &folder, const QString &openPath)
+{
+    LocalWebServer *srv = WebServers::instance()->serverFor(folder);
+    if (!srv && !openPath.isEmpty())
+        srv = WebServers::instance()->serverContaining(openPath);
+    auto *m = new QMenu(srv ? L("Веб-сервер — %1").arg(srv->url()) : L("Веб-сервер"), parent);
+    m->setIcon(glyphIcon(0xE774, QStyle::SP_DriveNetIcon));
+    QPointer<FolderView> self(this);
+    const auto ensure = [self, folder, openPath]() -> QString {
+        QString err;
+        LocalWebServer *s = WebServers::instance()->serverFor(folder);
+        if (!s && !openPath.isEmpty())
+            s = WebServers::instance()->serverContaining(openPath);
+        if (!s)
+            s = WebServers::instance()->start(folder, &err);
+        if (!s) {
+            if (self)
+                emit self->message(L("Не удалось запустить веб-сервер: %1").arg(err));
+            return QString();
+        }
+        return openPath.isEmpty() ? s->url() : s->urlFor(openPath);
+    };
+    m->addAction(srv ? L("Открыть во встроенном браузере") : L("Запустить и открыть во встроенном браузере"), this, [this, ensure] {
+        const QString u = ensure();
+        if (!u.isEmpty())
+            emit openWebRequested(u, QString());
+    });
+    m->addAction(srv ? L("Открыть в системном браузере") : L("Запустить и открыть в системном браузере"), this, [ensure] {
+        const QString u = ensure();
+        if (!u.isEmpty())
+            QDesktopServices::openUrl(QUrl(u));
+    });
+    m->addAction(L("Копировать адрес"), this, [this, ensure] {
+        const QString u = ensure();
+        if (!u.isEmpty()) {
+            QApplication::clipboard()->setText(u);
+            emit message(L("Скопировано: %1").arg(u));
+        }
+    });
+    if (srv) {
+        m->addSeparator();
+        m->addAction(L("Остановить веб-сервер"), this, [srv] { WebServers::instance()->stop(srv); });
+    }
+    return m;
+}
+
 void FolderView::showContextMenu(const QPoint &pos)
 {
     QAbstractItemView *v = currentView();
@@ -1289,7 +1369,7 @@ void FolderView::showContextMenu(const QPoint &pos)
         if (!it.children.isEmpty()) {
             auto *sub = new QMenu(it.text, parent);
             sub->setIcon(it.icon);
-            sub->setStyleSheet(QStringLiteral("QMenu { menu-scrollable: 1; }"));
+            makeMenuScrollable(sub);
             for (const ShellMenu::Item &c : it.children) {
                 if (c.separator) {
                     sub->addSeparator();
@@ -1417,7 +1497,12 @@ void FolderView::showContextMenu(const QPoint &pos)
             }
             if (WebApps::isBrowserViewable(p))
                 act(Primary, L("Просмотреть во вкладке"), [this, p] { emit openWebRequested(BrowserView::viewUrlFor(p), p); });
+            const QString sfx = QFileInfo(p).suffix().toLower();
+            if (sfx == u"html" || sfx == u"htm" || sfx == u"xhtml" || sfx == u"svg")
+                nm.add(Primary, webServerMenu(&menu, QFileInfo(p).absolutePath(), p));
         }
+        if (dir && localOnly)
+            nm.add(Primary, webServerMenu(&menu, paths.first()));
         if (shellRunAs >= 0)
             act(Primary, L("Запуск от имени администратора"), [shellPtr, id = shellRunAs, global, shellDir] { shellPtr->invoke(id, global, shellDir); });
         if (openWith) {
@@ -1470,12 +1555,26 @@ void FolderView::showContextMenu(const QPoint &pos)
                 nm.add(Extra, o);
         }
 
+        if (localOnly)
+            act(Last, paths.size() == 1 ? L("Спросить ИИ об этом") : L("Спросить ИИ о выбранном (%1)").arg(paths.size()),
+                [this, paths] { emit askAiRequested(paths); })
+                ->setIcon(glyphIcon(0xE99A, QStyle::SP_MessageBoxQuestion));
+        if (single && localOnly) {
+            QAction *who = act(Last, dir ? L("Кто использует папку?") : L("Кто использует файл?"), [this, p = paths.first()] { showWhoUses(p); });
+            who->setIcon(glyphIcon(0xE72E, QStyle::SP_MessageBoxQuestion));
+        }
         if (shellProperties >= 0)
             act(Last, L("Свойства"), [shellPtr, id = shellProperties, global, shellDir] { shellPtr->invoke(id, global, shellDir); }, QStringLiteral("Alt+Enter"));
         else
             act(Last, L("Свойства"), [this] { showProperties(); }, QStringLiteral("Alt+Enter"));
         if (localOnly)
-            act(Last, L("Показать в Проводнике Windows"), [p = paths.first()] { FileOps::revealInSystemExplorer(p); });
+            act(Last,
+#ifdef Q_OS_WIN
+                L("Показать в Проводнике Windows"),
+#else
+                L("Показать в файловом менеджере"),
+#endif
+                [p = paths.first()] { FileOps::revealInSystemExplorer(p); });
     } else {
         // ---- пустое место папки
         const bool writable = isWritable() && !m_searchActive;
@@ -1529,6 +1628,8 @@ void FolderView::showContextMenu(const QPoint &pos)
         if (canOpenSsh())
             act(Primary, L("SSH-терминал"), [this] { openSshTerminal(); });
         act(Primary, L("Обновить"), [this] { refresh(); }, QStringLiteral("F5"));
+        if (!m_loc.isVirtual() && !m_currentPath.isEmpty() && !m_searchActive)
+            nm.add(Primary, webServerMenu(&menu, m_currentPath));
 
         auto *view = new QMenu(L("Вид"), &menu);
         const struct { const char *t; ViewMode m; } modes[] = {
@@ -1566,7 +1667,19 @@ void FolderView::showContextMenu(const QPoint &pos)
         if (!m_currentPath.isEmpty()) {
             act(Last, m_loc.isVirtual() ? L("Копировать адрес папки") : L("Копировать путь к папке"), [this] { copyPathToClipboard(); });
             if (!m_loc.isVirtual())
-                act(Last, L("Открыть в Проводнике Windows"), [this] { FileOps::openPath(m_currentPath); });
+                act(Last,
+#ifdef Q_OS_WIN
+                    L("Открыть в Проводнике Windows"),
+#else
+                    L("Открыть в файловом менеджере"),
+#endif
+                    [this] { FileOps::openPath(m_currentPath); });
+            if (!m_loc.isVirtual() && !m_currentPath.isEmpty()) {
+                act(Last, L("Спросить ИИ об этой папке"), [this] { emit askAiRequested({m_currentPath}); })
+                    ->setIcon(glyphIcon(0xE99A, QStyle::SP_MessageBoxQuestion));
+                act(Last, L("Кто использует эту папку?"), [this] { showWhoUses(m_currentPath); })
+                    ->setIcon(glyphIcon(0xE72E, QStyle::SP_MessageBoxQuestion));
+            }
             if (shellProperties >= 0)
                 act(Last, L("Свойства"), [shellPtr, id = shellProperties, global, shellDir] { shellPtr->invoke(id, global, shellDir); });
             else

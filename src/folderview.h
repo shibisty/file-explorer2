@@ -5,6 +5,7 @@
 #include "vfs.h"
 
 #include <QPointer>
+#include <QFileInfo>
 #include <QStringList>
 #include <QWidget>
 
@@ -41,6 +42,7 @@ public:
     ~FolderView() override;
 
     void addFileActions(const QList<QAction *> &actions);
+    void removeFileActions(const QList<QAction *> &actions);
     void setSearchMenuActions(const QList<QAction *> &actions);
 
     // Навигация
@@ -75,6 +77,7 @@ public:
 
     // Файлы
     QStringList selectedPaths() const;
+    void openItem(const QString &path) { openPath(path, QFileInfo(path).isDir()); } // как двойной щелчок
     void openSelected();
     void copySelected(bool cut);
     void paste();
@@ -114,11 +117,14 @@ signals:
     void filesChanged(const QStringList &paths);
     void message(const QString &text);
     void openWebRequested(const QString &url, const QString &boundFile); // вкладка браузера
+    void askAiRequested(const QStringList &paths);                        // «Спросить ИИ»
 
 protected:
     bool eventFilter(QObject *obj, QEvent *e) override;
 
 private:
+    void showWhoUses(const QString &path);
+    QMenu *webServerMenu(QWidget *parent, const QString &folder, const QString &openPath = QString());
     void buildUi();
     void updateViews();
     void updateNav();

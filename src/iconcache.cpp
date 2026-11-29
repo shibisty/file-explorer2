@@ -87,7 +87,12 @@ namespace IconCache {
 QIcon icon(const QString &name, bool isDir) { return lookup(name, isDir).icon; }
 QString type(const QString &name, bool isDir) { return lookup(name, isDir).type; }
 QIcon archiveIcon() { return icon(QStringLiteral("a.zip"), false); }
-QIcon networkIcon() { return glyphIcon(0xE968, QStyle::SP_DriveNetIcon); }
+QIcon networkIcon()
+{
+    // Windows: значок сетевого диска оболочки — как у сетевых расположений в Проводнике (SIID_DRIVENET = 9)
+    static const QIcon stock = shellStockIcon(9);
+    return stock.isNull() ? glyphIcon(0xE968, QStyle::SP_DriveNetIcon) : stock;
+}
 QIcon cloudIcon() { return glyphIcon(0xE753, QStyle::SP_DriveNetIcon); }
 QIcon gitIcon() { return glyphIcon(0xE943, QStyle::SP_DirLinkIcon); }
 QIcon iconForScheme(const QString &scheme)

@@ -27,7 +27,7 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScreen>
-#include <QSettings>
+#include "appsettings.h"
 #include <QStandardPaths>
 #include <QTimer>
 #include <QToolButton>
@@ -609,7 +609,7 @@ public:
                     installed.insert(wstr([&](LPWSTR *s) { return e->Id(s); }), e);
             }
             const QVector<BrowserExtension> desired = WebApps::extensions();
-            QStringList known = QSettings().value(QStringLiteral("browser/extKnownIds")).toStringList();
+            QStringList known = AppSettings().value(QStringLiteral("browser/extKnownIds")).toStringList();
             QSet<QString> wanted;
             for (const BrowserExtension &d : desired) {
                 if (!d.id.isEmpty())
@@ -625,7 +625,7 @@ public:
                     known.removeAll(it.key());
                 }
             }
-            QSettings().setValue(QStringLiteral("browser/extKnownIds"), known);
+            AppSettings().setValue(QStringLiteral("browser/extKnownIds"), known);
             for (const BrowserExtension &d : desired) {
                 const auto it = d.id.isEmpty() ? installed.end() : installed.find(d.id);
                 const bool reload = !reloadPath.isEmpty() && QDir::cleanPath(d.path).compare(QDir::cleanPath(reloadPath), Qt::CaseInsensitive) == 0;
@@ -674,7 +674,7 @@ private:
                                             x.id = id;
                                     }
                                     WebApps::setExtensions(list);
-                                    QSettings s;
+                                    AppSettings s;
                                     QStringList known = s.value(QStringLiteral("browser/extKnownIds")).toStringList();
                                     if (!known.contains(id))
                                         known << id;
@@ -744,6 +744,7 @@ struct BrowserView::Impl
     std::vector<std::function<void()>> whenReady;
     QWidget *fullscreen = nullptr;
     bool wasMaximized = false;
+    bool parked = false;
 
     explicit Impl(BrowserView *view) : q(view) {}
 
@@ -1255,8 +1256,11 @@ void BrowserView::buildUi()
     }
 
     m_host = new QWidget(this);
-    m_host->setAttribute(Qt::WA_NativeWindow);
+    // Только сам хост — «родное» окно. Панели, области и вкладки вокруг должны остаться
+    // обычными виджетами Qt: иначе в Windows ломаются захват мыши и перенос вкладок.
+    setAttribute(Qt::WA_DontCreateNativeAncestors);
     m_host->setAttribute(Qt::WA_DontCreateNativeAncestors);
+    m_host->setAttribute(Qt::WA_NativeWindow);
     m_host->setFocusPolicy(Qt::StrongFocus);
     m_host->installEventFilter(this);
     auto *hl = new QVBoxLayout(m_host);
@@ -1380,6 +1384,24 @@ void BrowserView::reapplySettings()
 #endif
 }
 
+void BrowserView::parkNative()
+{
+#ifdef Q_OS_WIN
+    if (!d->ctl || d->fullscreen)
+        return;
+    static QWidget *parking = [] {
+        auto *w = new QWidget(nullptr, Qt::Tool);
+        w->setAttribute(Qt::WA_NativeWindow);
+        w->setAttribute(Qt::WA_DontShowOnScreen);
+        w->winId();
+        return w;
+    }();
+    d->ctl->SetIsVisible(FALSE);
+    d->ctl->SetParentWindow(reinterpret_cast<HWND>(parking->winId()));
+    d->parked = true;
+#endif
+}
+
 void BrowserView::setBoundFile(const QString &path) { m_boundFile = path; }
 QString BrowserView::boundFile() const { return m_boundFile; }
 
@@ -1423,6 +1445,11 @@ bool BrowserView::eventFilter(QObject *obj, QEvent *e)
         switch (e->type()) {
         case QEvent::Show:
             d->start();
+            if (d->ctl && d->parked) {
+                // вернулись из переноса: новое окно-родитель
+                d->parked = false;
+                d->ctl->SetParentWindow(reinterpret_cast<HWND>(m_host->winId()));
+            }
             if (d->ctl)
                 d->ctl->SetIsVisible(TRUE);
             // перемещение окна — WebView2 должен знать, где рисовать всплывающие элементы
@@ -1443,7 +1470,7 @@ bool BrowserView::eventFilter(QObject *obj, QEvent *e)
                 d->resize();
             break;
         case QEvent::WinIdChange:
-            if (d->ctl && !d->fullscreen)
+            if (d->ctl && !d->fullscreen && !d->parked)
                 d->ctl->SetParentWindow(reinterpret_cast<HWND>(m_host->winId()));
             break;
         case QEvent::FocusIn:

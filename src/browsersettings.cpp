@@ -19,7 +19,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
-#include <QSettings>
+#include "appsettings.h"
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -46,14 +46,14 @@ BrowserSettings::BrowserSettings(QWidget *parent)
 
     // ---- общие
     auto *form = new QFormLayout;
-    auto *home = new QLineEdit(QSettings().value(QStringLiteral("browser/home")).toString(), this);
+    auto *home = new QLineEdit(AppSettings().value(QStringLiteral("browser/home")).toString(), this);
     home->setPlaceholderText(L("стартовая страница проводника"));
-    connect(home, &QLineEdit::editingFinished, this, [home] { QSettings().setValue(QStringLiteral("browser/home"), home->text().trimmed()); });
+    connect(home, &QLineEdit::editingFinished, this, [home] { AppSettings().setValue(QStringLiteral("browser/home"), home->text().trimmed()); });
     form->addRow(L("Домашняя страница:"), home);
-    auto *search = new QLineEdit(QSettings().value(QStringLiteral("browser/search")).toString(), this);
+    auto *search = new QLineEdit(AppSettings().value(QStringLiteral("browser/search")).toString(), this);
     search->setPlaceholderText(QStringLiteral("https://www.google.com/search?q=%1"));
     search->setToolTip(L("%1 заменяется поисковым запросом"));
-    connect(search, &QLineEdit::editingFinished, this, [search] { QSettings().setValue(QStringLiteral("browser/search"), search->text().trimmed()); });
+    connect(search, &QLineEdit::editingFinished, this, [search] { AppSettings().setValue(QStringLiteral("browser/search"), search->text().trimmed()); });
     form->addRow(L("Поиск:"), search);
 
     auto *dl = new QWidget(this);
@@ -70,8 +70,29 @@ BrowserSettings::BrowserSettings(QWidget *parent)
         dll->addWidget(rb);
     }
     connect(group, &QButtonGroup::buttonClicked, this,
-            [](QAbstractButton *b) { QSettings().setValue(QStringLiteral("browser/downloads"), b->property("code").toString()); });
+            [](QAbstractButton *b) { AppSettings().setValue(QStringLiteral("browser/downloads"), b->property("code").toString()); });
     form->addRow(L("Загрузки:"), dl);
+
+    // Двойной щелчок по файлу: своя вкладка или системная программа
+    auto *inside = new QWidget(this);
+    auto *insl = new QVBoxLayout(inside);
+    insl->setContentsMargins(0, 0, 0, 0);
+    auto *openInside = new QCheckBox(L("Открывать во вкладке программы, если она умеет показать файл"), inside);
+    openInside->setToolTip(L("PDF, картинки, видео, звук, HTML, SVG, текст, JSON, CSV, Markdown. "
+                             "Остальные файлы открывает программа, назначенная в системе."));
+    openInside->setChecked(WebApps::openInsideEnabled());
+    insl->addWidget(openInside);
+    auto *outside = new QLineEdit(AppSettings().value(QStringLiteral("browser/openOutside")).toString(), inside);
+    outside->setPlaceholderText(L("всегда системной программой, например: mp4, mkv, docx"));
+    outside->setEnabled(openInside->isChecked());
+    insl->addWidget(outside);
+    connect(openInside, &QCheckBox::toggled, this, [outside](bool on) {
+        AppSettings().setValue(QStringLiteral("browser/openInside"), on);
+        outside->setEnabled(on);
+    });
+    connect(outside, &QLineEdit::editingFinished, this,
+            [outside] { AppSettings().setValue(QStringLiteral("browser/openOutside"), outside->text().trimmed()); });
+    form->addRow(L("Двойной щелчок:"), inside);
     lay->addLayout(form);
 
     const auto heading = [&](const QString &text) {

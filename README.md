@@ -7,13 +7,20 @@ regular Explorer.
 **Features at a glance**
 
 - Instant search by name, mask, regex, type, size and date, including inside archives.
-- Up to 4 panes, each with its own tabs.
+- Workspaces, each with up to 4 panes and their own tabs, switched from a taskbar-like dock.
+- Tabs, panes and whole workspaces can be dragged into another pane, another window or a new window.
 - Drag between panes to move files; hold Ctrl to copy.
 - The full Windows context menu, including third-party items such as 7-Zip.
 - Archives open like ordinary folders.
 - Connections to SFTP/SSH, FTP/FTPS, S3, Dropbox, Google Drive, OneDrive, Box, GitHub, GitLab and Bitbucket.
 - Built-in CMD/PowerShell terminal, with or without administrator rights.
+- Programs page: everything installed, grouped by meaning (games, browsers, 3D, databases…), launched in one click.
+- Games page: Steam, GOG, Epic Games, Ubisoft Connect and EA app games in one place.
+- One-click local web server for any folder, opened in the browser with live reload.
+- "Who is using this file?": processes holding a file or folder open, with end process / close handle.
 - Embedded Chromium browser (WebView2) with extensions and your own web apps.
+- AI chat that sees the open folder and works with files (Claude, OpenAI, Ollama, LM Studio…).
+- MCP server: Claude Desktop, Claude Code, Cursor and other AI clients get the same file tools.
 - Russian/English interface, light/dark theme.
 
 ## Screenshots
@@ -30,8 +37,14 @@ Captured from the Linux build: the Windows-only parts (shell menu items, the Web
 | File menu with "Open in 3D Viewer" (web app) | Terminal panel in the current folder |
 | ![New connection](_example/07-connection.png) | ![Settings](_example/08-settings.png) |
 | SFTP connection | Settings: language, theme, browser |
-| ![Dark theme](_example/09-dark-theme.png) | |
-| Dark theme | |
+| ![Dark theme](_example/09-dark-theme.png) | ![Dragging a tab](_example/10-tab-drag.png) |
+| Dark theme with desktop icons (Breeze Dark) and the folder menu | Dragging a tab to a pane edge creates a new pane |
+| ![Workspaces](_example/11-workspaces.png) | ![Programs and games](_example/12-programs-games.png) |
+| Workspaces: square tiles bottom left, bottom right, right top and right bottom | Programs by group and games from launchers |
+| ![Who is using a file](_example/13-who-uses.png) | ![AI chat](_example/14-ai-chat.png) |
+| "Who is using this file?" with the watch log | AI chat next to the folder: it lists the folder with a tool |
+| ![AI and MCP settings](_example/15-ai-mcp-settings.png) | ![Accessibility](_example/16-accessibility.png) |
+| Settings: model, permissions, MCP server and ready-made client configs | The "Extra large" accessibility preset |
 
 ## Building
 
@@ -117,6 +130,190 @@ When "This PC" is open, all drives are searched.
 Console benchmark of the engine: `build\explorer2_bench.exe C:\Users "*.jpg"`. It prints the number of matches,
 how many objects were scanned and the time taken.
 
+## Programs
+
+**Programs** (Ctrl+Shift+P) opens a tab with everything installed on the computer, sorted into groups:
+
+- games;
+- browsers;
+- 3D & CAD;
+- databases;
+- development;
+- graphics & photo;
+- video & music;
+- documents;
+- communication;
+- system & utilities;
+- other.
+
+**Where the list comes from:**
+
+- **Windows** — the Start menu's "All apps" list (`shell:AppsFolder`): ordinary programs and Microsoft Store apps,
+  with their own icons. Uninstallers, readme files and web links are left out.
+- **Linux** — `.desktop` launchers: system, user, Flatpak and Snap.
+- **macOS** — `/Applications`.
+
+**How groups are chosen:** a program is placed by its name, then its path and, on Linux, the categories from its
+`.desktop` file.
+
+**Using it:**
+
+- Click a tile to start the program; search by name at the top.
+- **Drag a tile to another group** to re-sort it your way. Right-click for "Run as administrator" (Windows),
+  "Open file location", "Group ▸" and "Hide". Your groups and hidden programs are kept in `settings.ini`
+  (`[appCategories]`, `apps/hidden`).
+
+## Games
+
+**Games** (Ctrl+Shift+G) collects installed games from the launchers into one tab, with a filter by launcher:
+
+| Launcher | Where the program looks | How it starts a game |
+|---|---|---|
+| Steam | `libraryfolders.vdf` and `appmanifest_*.acf` in every library; covers from Steam's cache | `steam://rungameid/<id>` |
+| GOG | registry `GOG.com\Games` | the game's exe |
+| Epic Games | `ProgramData\Epic\EpicGamesLauncher\Data\Manifests\*.item` | `com.epicgames.launcher://apps/…?action=launch` |
+| Ubisoft Connect | registry `Ubisoft\Launcher\Installs` | `uplay://launch/<id>/0` |
+| EA app | installed-programs entries published by Electronic Arts | the game's exe; the EA app picks it up |
+
+- Steam games show their library cover; the others show the game's icon.
+- Redistributables, Proton, runtimes, DLC and engines are left out.
+- Click to play. Right-click for "Open game folder" (opens in a tab), "Open in <launcher>" and "Hide".
+- On Linux only Steam is scanned, including the Flatpak version.
+
+## Who is using a file
+
+Right-click a file or folder (or empty space in a folder) and choose **Who is using this file? / folder?** to see
+which processes hold it right now. This is the "what is open" part of C:\fileDetector, rewritten natively: no
+Python, no ETW, no driver.
+
+**Where the answer comes from (Windows):**
+
+- **Restart Manager** — what Windows itself uses for "The file is open in …", with friendly names and services.
+- **Handles of all processes** — open files and folders, including a process whose working folder is inside
+  the folder. Named-pipe handles are skipped, so the scan does not hang.
+- **Loaded modules** — for `.dll` / `.exe` files, and for programs running from the folder.
+
+On Linux the same comes from `/proc/<pid>/fd`, `maps` and `cwd`.
+
+For a folder, files inside it count too, so you can see what keeps it from being deleted.
+
+**In the window:**
+
+- **Refresh.**
+- **Watch** — checks every 2 seconds and logs who opened and closed the file.
+- **End process** — asks first. If that needs rights you lack, it runs `taskkill` through a UAC prompt.
+- **Close handle** (Windows) — releases the file without ending the program, after a warning that the program may
+  misbehave.
+- **Program folder** — opens the program's folder in a tab.
+- **As administrator** — repeats the check elevated (`explorer2 --who-uses`), so processes of other users and
+  services become visible.
+
+**Limits:** files opened and closed between checks are not seen, and nothing records who used a file in the past.
+fileDetector's live READ/WRITE tracing through ETW is not included.
+
+## AI chat
+
+Open it with **AI** on the toolbar (Ctrl+Shift+A), or right-click files or a folder and choose **Ask AI about this**.
+The chat opens in a second pane if there is one, so the folder stays in view.
+
+**What the AI can do**
+
+- It sees the folder open in the active pane and the selected files.
+- It uses tools to work with the real file system: list folders, read text files, search by name or text inside
+  files, file details, who is using a file, list installed programs, open a folder or file in Explorer 2.
+- It can make changes: write a text file, create a folder, copy, move, rename, delete (to the recycle bin by
+  default), open with the system app, start a program, start a local web server.
+
+**Changes need your permission**
+
+Each change shows a bar in the chat with **Allow**, **Allow everything in this chat** and **Decline**. In
+Settings → AI you can choose instead:
+
+- read-only (change tools are not offered to the model at all);
+- ask before every change (default);
+- allow everything without asking.
+
+**Attaching files**
+
+Drag files onto the chat, or use **Ask AI about this**:
+
+- Images (PNG, JPEG, GIF, WebP; BMP/TIFF are converted, large ones are scaled down) are sent to the model as
+  pictures.
+- Text files up to 200 KB are sent as text.
+- Anything else is sent as a path, and the model reads it with its tools.
+
+Chats are saved in `chats/` next to `settings.ini`; the history button reopens them, and a chat tab comes back
+after a restart.
+
+**Models**
+
+| Service | Address | Key |
+|---|---|---|
+| Claude (Anthropic Messages API) | `https://api.anthropic.com` | required |
+| OpenAI | `https://api.openai.com/v1` | required |
+| OpenRouter | `https://openrouter.ai/api/v1` | required |
+| Ollama | `http://localhost:11434/v1` | not needed |
+| LM Studio | `http://localhost:1234/v1` | not needed |
+
+- **Load list** asks the service for its models.
+- The default Claude model is `claude-sonnet-5-5`.
+- Local models must support tool calling.
+- On Windows the key is stored encrypted with DPAPI.
+
+## MCP server
+
+Explorer 2 runs a Model Context Protocol server, so external AI clients get the same tools as the chat. With
+**Allow** in Explorer 2, a client can do the same changes the chat can.
+
+- **Address:** `http://127.0.0.1:39217/mcp` (or the next free port). It listens only on this computer.
+- **Access key:** required as `Authorization: Bearer <key>`. `Origin` and `Host` are checked against DNS
+  rebinding.
+- **Protocol versions:** the current stateless revision `2026-07-28` (with `server/discover`) and the earlier
+  `initialize`-based revisions `2025-11-25` … `2024-11-05`.
+- **Permissions:** set separately from the chat. Confirmations appear as a window in Explorer 2.
+
+Settings → AI has buttons that copy ready-made configuration:
+
+- **For Claude Desktop:** a `claude_desktop_config.json` snippet. Claude Desktop starts `explorer2.exe --mcp`
+  itself. That stdio bridge forwards to the running Explorer 2, and starts it minimized if it is closed.
+
+  ```json
+  { "mcpServers": { "explorer2": { "command": "C:\\…\\explorer2.exe", "args": ["--mcp"] } } }
+  ```
+
+- **For Claude Code:**
+
+  ```
+  claude mcp add --transport http explorer2 http://127.0.0.1:39217/mcp --header "Authorization: Bearer <key>"
+  ```
+
+- **JSON (HTTP):** an `mcpServers` entry with `type: http`, the URL and the header, for Cursor, `.mcp.json` and
+  similar clients.
+
+**New key** invalidates the old one, so update your clients afterwards.
+
+## Local web server
+
+To start a web server for a folder, right-click the folder (or empty space inside it) and choose **Web server ▸**:
+
+- start and open in the built-in browser, or in the system browser;
+- copy the address;
+- stop.
+
+For an `.html` file there is the same submenu, which opens that file through the server.
+
+**What the server does:**
+
+- Serves on `http://127.0.0.1:8080/`, or the next free port. It listens only on this computer.
+- Serves `index.html` for a folder, or a file list if there is none.
+- Sends correct MIME types (`.js`, `.mjs`, `.wasm`, `.json`, `.svg`, `.glb`…).
+- Supports Range requests, so video seeking works.
+- Does not let requests reach outside the folder.
+- **Live reload:** pages reload by themselves when files in the folder change (`node_modules` and `.git` are
+  ignored).
+
+Running servers appear in the status bar; from there you can open, copy the address, open the folder or stop.
+
 ## Panes and tabs
 
 **Panes**
@@ -146,7 +343,44 @@ how many objects were scanned and the time taken.
 - a folder in the list;
 - a tab header. Hovering over it with files switches to that tab.
 
-The layout, tabs and each tab's view are saved on exit.
+**Workspaces and the dock.** A workspace is a separate set of panes (up to 4) with their own tabs and sizes,
+like a virtual desktop. The dock at the bottom switches between them:
+
+- **Bottom left** is the main zone. "+" (Ctrl+Alt+N) creates a workspace there.
+- **Bottom right**, **right top** and **right bottom** are yours to arrange: drag tiles there from the main zone
+  and sort them by meaning. Empty zones take no space and appear as drop areas while a tile is being dragged.
+- A tile is a small square in the workspace's color, like an app folder on a phone. Inside are up to four icons
+  in a 2×2 grid:
+  - with several panes — one cell per pane, laid out like the panes, showing the icon of its open tab;
+  - with one pane — the icons of its tabs.
+  A badge shows the total number of tabs when not all of them fit. The name and the list of tabs are in the
+  tooltip.
+- Click a tile to switch; Ctrl+Alt+PgUp/PgDn cycles through workspaces.
+- Double-click renames. Right-click offers rename, color, tile position, "Open in new window" and close.
+- Drag a tile to reorder it, to another zone or to the dock of another window. Drop it outside the program's
+  windows and the workspace opens in a new window.
+- Dragging files over a tile switches to that workspace after a moment, as on the Windows taskbar.
+
+**Resizing panes.** Drag the handles between panes; they highlight under the mouse. Sizes are kept per workspace.
+
+**Dragging tabs between panes and windows.** Drag a tab off the tab bar (up or down) and drop it:
+
+- on the tab bar of any pane, in this or another window: the tab goes to that spot;
+- in the middle of another pane: the tab goes to the end of its tabs;
+- near an edge of a pane: a new pane opens on that side (while there are fewer than 4);
+- on a workspace tile in the dock: the tab goes to that workspace (hold it over the tile and the workspace opens,
+  so you can drop it into a specific pane);
+- outside the program's windows: the tab opens in a new window.
+
+**Dragging a whole pane.** Grab the empty space of a pane's tab row (right of the tabs) and drag. The pane with
+all its tabs goes onto another pane, next to a pane edge, onto a workspace tile, or into a new window.
+
+While dragging, the target is highlighted and a label under the cursor shows what will happen. Esc cancels.
+This works for folder, browser and settings tabs. A pane that loses its last tab closes; a window that loses
+its last tab closes too.
+
+Workspaces, their panes, tabs (folders and browser pages), sizes, colors and tile positions are saved on exit
+to `settings.ini`. With several windows open, the session of the window closed last is saved.
 
 ## Context menu
 
@@ -223,18 +457,44 @@ Press Ctrl+` or click **Terminal** to open a panel below the file list, in the c
 
 ## Settings
 
+All settings and the session are stored in one `settings.ini`:
+
+- next to `explorer2.exe` if a `settings.ini` already exists there (portable mode);
+- otherwise in `%LOCALAPPDATA%\Explorer2\settings.ini` (Linux: `~/.config/Explorer2/settings.ini`).
+
+On first start, settings from earlier versions (Windows registry) are copied there.
+
 **Settings** (Ctrl+,) opens a settings tab:
 
 - **Language:** Russian or English (takes effect after a restart).
 - **Theme:** follow Windows, light, or dark (applies immediately).
+- **Accessibility:** interface size, applied immediately (see below).
 - **Browser:** home page, search engine, download folder, extensions and web apps.
 
 Hidden and system files are always visible.
+
+**Accessibility**
+
+| Preset | Font | Command bar icons | Tabs | List rows |
+|---|---|---|---|---|
+| Compact | 100 % | 16 px | style default | 22 px |
+| Like Windows Explorer (default) | 110 % | 20 px | 38 px | 30 px |
+| Large | 125 % | 24 px | 44 px | 38 px |
+| Extra large | 150 % | 32 px | 52 px | 46 px |
+
+- Each preset also sets the icon size in lists and menus, the height of fields and buttons, and the workspace tile size.
+- Changing any of these values switches to **Custom sizes**.
+- Sizes are applied through a proxy over the system style, so controls keep their native look.
 
 ## Embedded browser (WebView2)
 
 Open a browser tab with **Browser** (Ctrl+Shift+B) or "New browser tab" in the tab menu. It runs Microsoft
 Edge WebView2 (Chromium) right inside a pane, next to your folders.
+
+**Double-click opens files inside the program.** PDF, images, video, audio, HTML, SVG, text, JSON, CSV
+and Markdown open in a tab of the program; everything else goes to the app assigned in Windows. Turn
+this off, or list types that should always open in the system app (`mp4, mkv, docx`), in
+Settings → Browser → Double-click.
 
 **Media and codecs**
 
@@ -297,6 +557,31 @@ Only files the user opened are served, each behind a random token. Third-party s
 
 On Linux the browser tab is a placeholder with an "Open in system browser" button.
 
+## Native look
+
+Icons and windows come from the operating system wherever possible:
+
+- **File, folder and drive icons:**
+  - Windows — from the shell, exactly as in Explorer;
+  - Linux — from the desktop icon theme by file type.
+- **Command icons:**
+  - Windows 10/11 — Segoe Fluent Icons / Segoe MDL2 glyphs, the same as Explorer uses. They recolor with the
+    light/dark theme.
+  - Linux — the desktop icon theme. If the desktop sets none, the first installed of Breeze, Adwaita, Papirus,
+    Yaru… is used, and its dark variant in the dark theme. SVG themes need the Qt SVG plugin
+    (`qt6-svg-plugins`), which desktop distributions usually have.
+  - macOS with Qt 6.7+ — SF Symbols.
+  - Otherwise — the standard icons of the Qt style.
+- **Network connections** use the Windows shell's network-drive icon.
+- **Windows and controls:**
+  - Windows 11 — the system style (`windows11`) with rounded menus; on Windows 10 — the system style, and Fusion
+    only for the dark theme.
+  - Linux — the desktop's Qt style (Breeze, etc.).
+  - No style sheets override the system look: the active-pane frame, the pane resize handles and the workspace
+    highlight are painted in the system accent color.
+- **Title bar:** dark in the dark theme; Windows 11 22H2+ gets the Mica backdrop, like Explorer.
+- **File dialogs:** native ones of the OS.
+
 ## Everything else works like Explorer
 
 - **Breadcrumb address bar.**
@@ -327,6 +612,14 @@ On Linux the browser tab is a placeholder with an "Open in system browser" butto
 | `src/searchmodel.*` | results model |
 | `src/mainwindow.*` | main window, commands, pane layout, session saving |
 | `src/pane.*` | a pane with tabs (folders, browser, settings) |
+| `src/tabdrag.*` | dragging tabs and panes between panes, workspaces and windows |
+| `src/workspace.*` | a workspace: panes, splitters, tile summary |
+| `src/workspacedock.*` | the dock: workspace tiles and the three zones |
+| `src/appsettings.*` | `settings.ini` location and migration |
+| `src/appcatalog.*` | installed programs and launcher games: scanning, groups, launching |
+| `src/launcherpage.*` | the Programs and Games tabs |
+| `src/webserver.*` | the local web server with live reload |
+| `src/fileusage.*`, `src/whousesdialog.*` | who is using a file: Restart Manager, handle and module scan; the dialog |
 | `src/folderview.*` | a folder tab: address, search, views, file operations |
 | `src/browserview.*` | browser tab, WebView2 environment, bridge, extensions |
 | `src/browsersettings.*`, `src/webapps.*` | browser settings, web apps, extensions |
@@ -337,10 +630,16 @@ On Linux the browser tab is a placeholder with an "Open in system browser" butto
 | `src/shellmenu.*` | Windows shell context menu |
 | `src/pty.*`, `src/terminalwidget.*` | terminal (ConPTY, elevated helper, VT emulator) |
 | `src/settingspage.*` | settings tab |
+| `src/aitools.*` | file tools shared by the AI chat and the MCP server, permissions, confirmations |
+| `src/aiclient.*` | streaming clients for the Anthropic Messages API and OpenAI-compatible APIs |
+| `src/aichatpage.*` | the AI chat tab: conversation, tool loop, attachments, history |
+| `src/aisettings.*` | Settings → AI: model, keys, permissions, MCP server |
+| `src/mcpserver.*` | MCP server (Streamable HTTP) and the `--mcp` stdio bridge |
 | `src/addressbar.*` | address bar |
 | `src/thumbnails.*` | thumbnails and the file-system model |
 | `src/fileops.*` | file operations through the Windows shell |
 | `src/uiutil.*` | icons and themes |
+| `src/uiscale.*`, `src/accessibilitysettings.*` | interface sizes (proxy style) and the Accessibility settings section |
 | `src/i18n*` | Russian/English strings |
 | `third_party/webview2/` | `webview2_min.h` (WebView2 SDK interfaces) and Microsoft-signed `WebView2Loader.dll` for x64/x86/arm64 |
 | `tools/gen_webview2.py` | generator for `webview2_min.h` |

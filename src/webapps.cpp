@@ -7,7 +7,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
-#include <QSettings>
+#include "appsettings.h"
 #include <QUrl>
 
 QString WebApp::startUrl() const
@@ -116,7 +116,7 @@ namespace WebApps {
 
 QVector<WebApp> apps()
 {
-    QSettings s;
+    AppSettings s;
     QVector<WebApp> out;
     const int n = s.beginReadArray(QStringLiteral("browser/apps"));
     for (int i = 0; i < n; ++i) {
@@ -137,7 +137,7 @@ QVector<WebApp> apps()
 
 void setApps(const QVector<WebApp> &list)
 {
-    QSettings s;
+    AppSettings s;
     s.remove(QStringLiteral("browser/apps"));
     s.beginWriteArray(QStringLiteral("browser/apps"), int(list.size()));
     for (int i = 0; i < list.size(); ++i) {
@@ -199,7 +199,7 @@ QString makeId(const QString &name, const QVector<WebApp> &existing)
 
 QVector<BrowserExtension> extensions()
 {
-    QSettings s;
+    AppSettings s;
     QVector<BrowserExtension> out;
     const int n = s.beginReadArray(QStringLiteral("browser/extensions"));
     for (int i = 0; i < n; ++i) {
@@ -219,7 +219,7 @@ QVector<BrowserExtension> extensions()
 
 void setExtensions(const QVector<BrowserExtension> &list)
 {
-    QSettings s;
+    AppSettings s;
     s.remove(QStringLiteral("browser/extensions"));
     s.beginWriteArray(QStringLiteral("browser/extensions"), int(list.size()));
     for (int i = 0; i < list.size(); ++i) {
@@ -233,12 +233,12 @@ void setExtensions(const QVector<BrowserExtension> &list)
 
 QString homePage()
 {
-    return QSettings().value(QStringLiteral("browser/home")).toString().trimmed();
+    return AppSettings().value(QStringLiteral("browser/home")).toString().trimmed();
 }
 
 QString searchUrl()
 {
-    QString s = QSettings().value(QStringLiteral("browser/search")).toString().trimmed();
+    QString s = AppSettings().value(QStringLiteral("browser/search")).toString().trimmed();
     if (!s.contains(QLatin1String("%1")))
         s = QStringLiteral("https://www.google.com/search?q=%1");
     return s;
@@ -246,7 +246,7 @@ QString searchUrl()
 
 QString downloadMode()
 {
-    return QSettings().value(QStringLiteral("browser/downloads"), QStringLiteral("active")).toString();
+    return AppSettings().value(QStringLiteral("browser/downloads"), QStringLiteral("active")).toString();
 }
 
 QString urlFromInput(const QString &input)
@@ -286,6 +286,30 @@ bool isBrowserViewable(const QString &fileName)
         QStringLiteral("txt"), QStringLiteral("log"), QStringLiteral("json"), QStringLiteral("xml"), QStringLiteral("csv"),
         QStringLiteral("md")};
     return ext.contains(QFileInfo(fileName).suffix().toLower());
+}
+
+bool openInsideEnabled()
+{
+    return AppSettings().value(QStringLiteral("browser/openInside"), true).toBool();
+}
+
+QStringList openOutsideSuffixes()
+{
+    QStringList out;
+    const QString raw = AppSettings().value(QStringLiteral("browser/openOutside")).toString();
+    for (QString s : raw.split(QRegularExpression(QStringLiteral("[\\s,;]+")), Qt::SkipEmptyParts)) {
+        while (s.startsWith(u'*') || s.startsWith(u'.'))
+            s.remove(0, 1);
+        if (!s.isEmpty())
+            out << s.toLower();
+    }
+    return out;
+}
+
+bool shouldOpenInside(const QString &fileName)
+{
+    return openInsideEnabled() && isBrowserViewable(fileName)
+           && !openOutsideSuffixes().contains(QFileInfo(fileName).suffix().toLower());
 }
 
 } // namespace WebApps

@@ -58,4 +58,8 @@ QString urlFromInput(const QString &text); // адрес или поисковы
 
 // Расширения, которые удобно смотреть прямо во вкладке браузера
 bool isBrowserViewable(const QString &fileName);
+// Двойной щелчок: открывать файл внутри программы, если она умеет (по умолчанию — да)
+bool openInsideEnabled();
+QStringList openOutsideSuffixes();   // исключения: эти типы всегда открывает система
+bool shouldOpenInside(const QString &fileName); // включено, умеем показать и тип не в исключениях
 } // namespace WebApps

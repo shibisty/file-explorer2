@@ -38,6 +38,23 @@ set(SOURCES
     src/browserview.cpp src/browserview.h
     src/browsersettings.cpp src/browsersettings.h
     src/webapps.cpp src/webapps.h
+    src/tabdrag.cpp src/tabdrag.h
+    src/workspace.cpp src/workspace.h
+    src/workspacedock.cpp src/workspacedock.h
+    src/appsettings.cpp src/appsettings.h
+    src/webserver.cpp src/webserver.h
+    src/appcatalog.cpp src/appcatalog.h
+    src/launcherpage.cpp src/launcherpage.h
+    src/fileusage.cpp src/fileusage.h
+    src/crashlog.cpp src/crashlog.h
+    src/aitools.cpp src/aitools.h
+    src/aiclient.cpp src/aiclient.h
+    src/aichatpage.cpp src/aichatpage.h
+    src/aisettings.cpp src/aisettings.h
+    src/mcpserver.cpp src/mcpserver.h
+    src/uiscale.cpp src/uiscale.h
+    src/accessibilitysettings.cpp src/accessibilitysettings.h
+    src/whousesdialog.cpp src/whousesdialog.h
 )
 
 if(WIN32)
@@ -66,7 +83,7 @@ endif()
 if(WIN32)
     set_target_properties(explorer2 PROPERTIES WIN32_EXECUTABLE ON)
     target_compile_definitions(explorer2 PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(explorer2 PRIVATE shell32 shlwapi ole32 uuid crypt32 ws2_32)
+    target_link_libraries(explorer2 PRIVATE shell32 shlwapi ole32 uuid crypt32 ws2_32 dwmapi psapi)
 
     # Встроенный браузер: Microsoft Edge WebView2 (заголовок сгенерирован из SDK,
     # WebView2Loader.dll загружается динамически и лежит рядом с exe)
@@ -86,9 +103,22 @@ if(WIN32)
     # libssh2 из каталога Qt и OpenSSL/zlib из MSYS2 (как в ssh-editor)
     if(LIBSSH2_LIBRARY)
         get_filename_component(_ssh2_dir "${LIBSSH2_LIBRARY}" DIRECTORY)
-        set(_dll_dirs "${_ssh2_dir}/../bin" "C:/msys64/mingw64/bin")
+        # libssh2.dll зависит от libcrypto-3-x64.dll: без неё Windows не запустит программу вовсе
+        # (Qt Creator пишет только «terminated abnormally»). Ищем её везде, где она обычно бывает.
+        find_package(OpenSSL QUIET)
+        set(_dll_dirs
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openssl/${_wv2_arch}"
+            "${_ssh2_dir}/../bin" "${_ssh2_dir}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../ssh-editor/libs"
+            "C:/msys64/mingw64/bin" "C:/msys64/ucrt64/bin"
+            "C:/Program Files/OpenSSL-Win64/bin" "C:/Program Files/OpenSSL/bin"
+            "C:/Qt/Tools/OpenSSLv3/Win_x64/bin")
         if(OPENSSL_ROOT_DIR)
-            list(PREPEND _dll_dirs "${OPENSSL_ROOT_DIR}/bin")
+            list(PREPEND _dll_dirs "${OPENSSL_ROOT_DIR}/bin" "${OPENSSL_ROOT_DIR}")
+        endif()
+        if(OPENSSL_CRYPTO_LIBRARY)
+            get_filename_component(_ossl_dir "${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
+            list(APPEND _dll_dirs "${_ossl_dir}/../bin" "${_ossl_dir}")
         endif()
         set(_dlls)
         foreach(_d IN LISTS _dll_dirs)
@@ -101,6 +131,11 @@ if(WIN32)
                 endif()
             endforeach()
         endforeach()
+        if(NOT "libcrypto-3-x64.dll" IN_LIST _dll_names)
+            message(WARNING "Не найдена libcrypto-3-x64.dll, нужная libssh2.dll. Без неё explorer2.exe не запустится "
+                            "(«terminated abnormally»). Положите libcrypto-3-x64.dll (и libssl-3-x64.dll) в "
+                            "third_party/openssl/${_wv2_arch}/ или передайте -DOPENSSL_ROOT_DIR=<путь>.")
+        endif()
         if(_dlls)
             message(STATUS "DLL для SFTP: ${_dlls}")
             add_custom_command(TARGET explorer2 POST_BUILD

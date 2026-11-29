@@ -1,4 +1,6 @@
 #include "settingspage.h"
+#include "aisettings.h"
+#include "accessibilitysettings.h"
 
 #include "archive.h"
 #include "browsersettings.h"
@@ -17,7 +19,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
-#include <QSettings>
+#include "appsettings.h"
 #include <QVBoxLayout>
 
 SettingsPage::SettingsPage(QWidget *parent)
@@ -66,7 +68,7 @@ SettingsPage::SettingsPage(QWidget *parent)
     lay->addWidget(langNote);
     connect(lang, &QComboBox::currentIndexChanged, this, [this, lang] {
         const QString code = lang->currentData().toString();
-        QSettings().setValue(QStringLiteral("language"), code);
+        AppSettings().setValue(QStringLiteral("language"), code);
         // Вопрос — на выбранном языке
         const Lang old = I18n::language();
         I18n::setLanguage(I18n::fromCode(code));
@@ -92,14 +94,22 @@ SettingsPage::SettingsPage(QWidget *parent)
     }
     connect(themes, &QButtonGroup::buttonClicked, this, [](QAbstractButton *b) {
         const QString code = b->property("code").toString();
-        QSettings().setValue(QStringLiteral("theme"), code);
+        AppSettings().setValue(QStringLiteral("theme"), code);
         applyTheme(code);
         Browser::applyColorScheme();
     });
 
+    // ---- специальные возможности
+    section(L("Специальные возможности"));
+    lay->addWidget(new AccessibilitySettings(page));
+
     // ---- браузер
     section(L("Браузер"));
     lay->addWidget(new BrowserSettings(page));
+
+    // ---- ИИ и MCP
+    section(L("ИИ"));
+    lay->addWidget(new AiSettings(page));
 
     // ---- сведения
     section(L("О программе"));

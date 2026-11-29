@@ -12,7 +12,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
-#include <QSettings>
+#include "appsettings.h"
 #include <QSpinBox>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -157,7 +157,7 @@ void ConnectionStore::remove(const QString &id)
 
 void ConnectionStore::load()
 {
-    QSettings s;
+    AppSettings s;
     const int n = s.beginReadArray(QStringLiteral("connections"));
     for (int i = 0; i < n; ++i) {
         s.setArrayIndex(i);
@@ -187,7 +187,7 @@ void ConnectionStore::load()
 
 void ConnectionStore::save()
 {
-    QSettings s;
+    AppSettings s;
     s.remove(QStringLiteral("connections"));
     s.beginWriteArray(QStringLiteral("connections"), m_list.size());
     for (int i = 0; i < m_list.size(); ++i) {
