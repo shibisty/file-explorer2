@@ -5,6 +5,7 @@
 #include "appsettings.h"
 #include "i18n.h"
 #include "mcpserver.h"
+#include "uiutil.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -180,7 +181,7 @@ AiSettings::AiSettings(QWidget *parent)
 
     // Готовые настройки для клиентов
     auto *copyRow = new QHBoxLayout;
-    const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+    const QString exe = launchCommandPath(); // из Store — через псевдоним explorer2.exe
     const auto copied = [this](const QString &text, const QString &what) {
         QApplication::clipboard()->setText(text);
         m_mcpLog->setText(L("Скопировано: %1").arg(what));

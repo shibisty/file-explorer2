@@ -37,6 +37,9 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("Explorer2"));
     QApplication::setApplicationName(QStringLiteral("Explorer2"));
+#ifdef EXPLORER2_VERSION
+    QApplication::setApplicationVersion(QStringLiteral(EXPLORER2_VERSION));
+#endif
 
     CrashLog::install(); // explorer2.log: сообщения Qt, ASSERT и цепочка вызовов при падении
     AppSettings::migrateLegacy(); // прежние версии хранили настройки в реестре

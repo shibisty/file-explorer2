@@ -54,6 +54,14 @@ Captured from the Linux build: the Windows-only parts (shell menu items, the Web
 - For another Qt version, run `set QTDIR=C:\Qt\<version>\mingw_64` first.
 - The ready-to-run program with all DLLs ends up in `dist\explorer2.exe`.
 
+**Microsoft Store (MSIX):** run `build-store.ps1` (or `build-store.bat`).
+
+- It builds a Release version and collects the package with all DLLs and tile icons.
+- It produces `dist-store\Explorer2_<version>_x64.msixupload` for Partner Center.
+- `-Sign -Install` installs the package on this PC for testing; `-Wack` runs the certification kit.
+- Identity, publisher and version are set in `packaging/msix/store.config.json`.
+- Details are in [packaging/msix/README.md](packaging/msix/README.md).
+
 **Qt Creator:**
 
 1. File → Open File or Project → `CMakeLists.txt`.
@@ -313,6 +321,105 @@ For an `.html` file there is the same submenu, which opens that file through the
   ignored).
 
 Running servers appear in the status bar; from there you can open, copy the address, open the folder or stop.
+
+## Version history of a file
+
+Right-click a file and choose **Keep change history…** to give that file its own version history.
+
+**What happens when you turn it on**
+
+- A copy of the file goes into the history first, as version 1 ("Original").
+- After that, each version stores only the parts that changed. The file is split into chunks by content
+  (FastCDC), each chunk is identified by its BLAKE2b-256 hash, and new chunks are compressed with zlib.
+  For example, changing 100 bytes in a 5 MB file stores one 16 KB chunk.
+- A version is not created when the content is the same as the previous one.
+
+**Budget**
+
+You choose how often to save a version: after every change (at most every 10 s), or at most once a minute,
+5 minutes, 15 minutes, an hour, 6 hours or a day. Changes in between are merged into one version. A file that
+is still being written is retried a few seconds later, so a version never mixes two states.
+
+**History window** (right-click → **Version history…**)
+
+- **Restore:** writes a version back into the file. The current state is saved as a version first, so you can
+  go backward and forward.
+- **Save a copy next to it:** writes the version as "name (version N).ext".
+- **Compare:** one selected version against the current file, or two versions against each other. Text files
+  get a line-by-line diff; for other files you can open both versions.
+- You can also save a version now, change the budget, or stop keeping history (keeping or deleting it).
+
+**Where the history goes**
+
+- There is always the Explorer storage on this computer. Its folder can be changed in **Settings → Version
+  history**, and the existing history moves with it.
+- You can add more places:
+  - any folder, for example a Google Drive, OneDrive or Dropbox folder on this computer, or a network folder;
+  - any Explorer connection (SFTP, FTP, S3, Google Drive, Dropbox…) with a folder on it.
+- After each version, the new pack and `manifest.json` are copied there. If a copy fails, it is retried with
+  the next version.
+
+**Storage format**
+
+- One file per version, so the history syncs well to clouds:
+  - `files/<id>/manifest.json`: the version list (time, size, hash, note, chunker parameters);
+  - `files/<id>/packs/<n>.pack`: the new chunks of version n, plus the full list of chunks of that version;
+  - `tracked.json`: tracked files and their budgets.
+- Chunk size is chosen once per file from its size (average 16 KB for files up to 64 MB, larger for bigger
+  files).
+- The history is recorded while Explorer 2 is running. Changes made while it is closed become one version at
+  the next start.
+
+## Large folders
+
+The file list uses its own folder model instead of `QFileSystemModel`.
+
+**Reading and paging**
+
+- The folder is read in the background in one pass (names, sizes, dates) and sorted there.
+- The view receives rows in pages of 400, and scrolling down loads the next page.
+- Icons, file types and thumbnails are computed only for the rows on screen. Icons and types are cached per
+  extension; programs, shortcuts and icon files get their own.
+- **Select all** (Ctrl+A) still selects every item in the folder, and the status bar shows the full count.
+
+**Cache**
+
+- A folder you opened before is shown instantly from the cache, in memory or `filelists.bin` in the cache
+  folder (the last 64 folders with up to 30 000 items each).
+- A fresh listing is then read in the background and applied as a diff: new items appear in place, deleted
+  ones disappear, changed sizes and dates update. Scrolling, selection and an open rename stay as they are.
+
+**Startup and changes on disk**
+
+- Tabs in the background do not read their folders until you open them, so restoring many tabs at startup
+  does not load the disk.
+- The open folder is watched. Copying thousands of files causes one re-read (after a short pause), not
+  thousands.
+- Names sort naturally (`file2` before `file10`), folders first, the same way on every system.
+
+## Navigation panel
+
+- **Collapse to icons:** the arrow at the top collapses the panel to a narrow strip of icons (the same places
+  as in Quick access, at workspace-tile size). The icons stay clickable. Dragging the panel almost to zero width
+  also collapses it, so it never disappears completely. The arrow on the strip expands it again.
+- **Heights:** the handle between Quick access and the folder tree sets how much height each one gets.
+  Heights, the collapsed state and the width are saved in `settings.ini`.
+- **Folder tree without horizontal scrolling:**
+  - each level is indented half as much as usual;
+  - the tree shifts left as you scroll, so the shallowest visible level always starts at the left edge;
+    scrolling back up restores the indent;
+  - when there are more levels than fit in the width, the indent stops growing, and the extra depth is shown
+    by a tinted row background and small bars on the left;
+  - the arrow next to a folder expands or collapses it without opening the folder.
+- **Lazy loading with a cache:**
+  - a branch is read from disk only when you expand it (or open a folder inside it);
+  - lists of subfolders are cached with the folder's modification date, so a folder you expanded before and
+    that has not changed opens instantly, even after a restart; the date is checked in the background;
+  - expanded folders are watched, so a change on disk updates only that branch, and expanded branches stay
+    expanded;
+  - the arrow is shown only for folders that have subfolders (checked in the background, like Explorer);
+  - the cache is `dircache.bin` in the program's cache folder (`%LOCALAPPDATA%\Explorer2\cache` on
+    Windows) and keeps the 30 000 most recently used folders.
 
 ## Panes and tabs
 
@@ -639,6 +746,11 @@ Icons and windows come from the operating system wherever possible:
 | `src/thumbnails.*` | thumbnails and the file-system model |
 | `src/fileops.*` | file operations through the Windows shell |
 | `src/uiutil.*` | icons and themes |
+| `src/navtree.*` | folder tree with shifting indent and depth tint |
+| `build-store.ps1`, `packaging/msix/*` | Microsoft Store package: manifest template, store.config.json, tile assets |
+| `src/fastcdc.h`, `src/history.*`, `src/historydialog.*` | file version history: FastCDC chunking, packs, budget, restore/compare, copies to other places |
+| `src/fsmodel.*`, `src/naturalsort.h` | folder model for the file list: background reading, paging, listing cache |
+| `src/dirtreemodel.*`, `src/dircache.*` | lazy folder-tree model and the subfolder cache keyed by modification date |
 | `src/uiscale.*`, `src/accessibilitysettings.*` | interface sizes (proxy style) and the Accessibility settings section |
 | `src/i18n*` | Russian/English strings |
 | `third_party/webview2/` | `webview2_min.h` (WebView2 SDK interfaces) and Microsoft-signed `WebView2Loader.dll` for x64/x86/arm64 |

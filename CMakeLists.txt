@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(Explorer2 VERSION 2.0 LANGUAGES CXX)
+# Версия: build-store.ps1 передаёт -DEXPLORER2_VERSION=2.1.0 (из store.config.json)
+set(EXPLORER2_VERSION "2.0.0" CACHE STRING "Explorer 2 version (major.minor.patch)")
+project(Explorer2 VERSION ${EXPLORER2_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,15 +55,28 @@ set(SOURCES
     src/aisettings.cpp src/aisettings.h
     src/mcpserver.cpp src/mcpserver.h
     src/uiscale.cpp src/uiscale.h
+    src/navtree.cpp src/navtree.h
+    src/dircache.cpp src/dircache.h
+    src/fsmodel.cpp src/fsmodel.h
+    src/naturalsort.h
+    src/fastcdc.h
+    src/history.cpp src/history.h
+    src/historydialog.cpp src/historydialog.h
+    src/dirtreemodel.cpp src/dirtreemodel.h
+    src/gripsplitter.h
     src/accessibilitysettings.cpp src/accessibilitysettings.h
     src/whousesdialog.cpp src/whousesdialog.h
 )
 
 if(WIN32)
-    list(APPEND SOURCES app.rc)
+    # app.rc — значок и сведения о версии в свойствах файла
+    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/app.rc.in ${CMAKE_CURRENT_BINARY_DIR}/app.rc @ONLY)
+    file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/app.ico DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
+    list(APPEND SOURCES ${CMAKE_CURRENT_BINARY_DIR}/app.rc)
 endif()
 
 add_executable(explorer2 ${SOURCES})
+target_compile_definitions(explorer2 PRIVATE EXPLORER2_VERSION="${PROJECT_VERSION}")
 target_link_libraries(explorer2 PRIVATE Qt6::Widgets Qt6::Network)
 
 # SFTP: libssh2 (как в ssh-editor). Без неё программа собирается, но SFTP недоступен.

@@ -10,6 +10,7 @@
 #include <QFont>
 #include <QLineEdit>
 #include <QListView>
+#include <QPainter>
 #include <QProxyStyle>
 #include <QStyleFactory>
 #include <QStyleOption>
@@ -33,6 +34,89 @@ public:
     explicit ScaleStyle(QStyle *base)
         : QProxyStyle(base)
     {
+    }
+
+    // Выделение и наведение в списках — заметные, как в Проводнике: подложка цвета
+    // акцента со скруглёнными краями; строка таблицы — одной полосой через все колонки
+    void drawPrimitive(PrimitiveElement pe, const QStyleOption *opt, QPainter *p, const QWidget *w) const override
+    {
+        if (pe == PE_PanelItemViewRow) {
+            // фон строки — без выделения (его рисуем сами в ячейках)
+            if (const auto *vo = qstyleoption_cast<const QStyleOptionViewItem *>(opt)) {
+                QStyleOptionViewItem o = *vo;
+                o.state &= ~(State_Selected | State_MouseOver);
+                QProxyStyle::drawPrimitive(pe, &o, p, w);
+                return;
+            }
+        }
+        if (pe == PE_PanelItemViewItem) {
+            if (const auto *vo = qstyleoption_cast<const QStyleOptionViewItem *>(opt)) {
+                const bool sel = vo->state & State_Selected;
+                const bool hover = (vo->state & State_MouseOver) && (vo->state & State_Enabled);
+                if (vo->backgroundBrush.style() != Qt::NoBrush)
+                    p->fillRect(vo->rect, vo->backgroundBrush);
+                if (!sel && !hover)
+                    return;
+                const bool dark = vo->palette.color(QPalette::Base).lightness() < 128;
+                const bool active = vo->state & State_Active;
+                QColor fill, edge(Qt::transparent);
+                if (sel) {
+                    fill = active ? accentColor() : vo->palette.color(QPalette::Text);
+                    fill.setAlphaF(active ? (dark ? 0.38 : 0.24) : (dark ? 0.20 : 0.12));
+                    if (hover)
+                        fill.setAlphaF(fill.alphaF() + 0.08);
+                    edge = active ? accentColor() : fill;
+                    edge.setAlphaF(active ? 0.75 : 0.0);
+                } else {
+                    fill = vo->palette.color(QPalette::Text);
+                    fill.setAlphaF(dark ? 0.09 : 0.06);
+                }
+                QRect r = vo->rect.adjusted(1, 1, -1, -1);
+                const int radius = 4;
+                // ячейки одной строки: скругляем только края строки
+                p->save();
+                p->setClipRect(vo->rect);
+                switch (vo->viewItemPosition) {
+                case QStyleOptionViewItem::Beginning:
+                    r.setRight(r.right() + radius + 2);
+                    break;
+                case QStyleOptionViewItem::Middle:
+                    r.setLeft(r.left() - radius - 2);
+                    r.setRight(r.right() + radius + 2);
+                    break;
+                case QStyleOptionViewItem::End:
+                    r.setLeft(r.left() - radius - 2);
+                    break;
+                default:
+                    break;
+                }
+                p->setRenderHint(QPainter::Antialiasing);
+                p->setPen(edge.alpha() > 0 ? QPen(edge, 1) : Qt::NoPen);
+                p->setBrush(fill);
+                p->drawRoundedRect(QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+                p->restore();
+                return;
+            }
+        }
+        QProxyStyle::drawPrimitive(pe, opt, p, w);
+    }
+
+    // Текст выделенной строки — обычного цвета: подложка полупрозрачная
+    void drawControl(ControlElement ce, const QStyleOption *opt, QPainter *p, const QWidget *w) const override
+    {
+        if (ce == CE_ItemViewItem) {
+            if (const auto *vo = qstyleoption_cast<const QStyleOptionViewItem *>(opt)) {
+                // Подложку рисуем сами (у системного стиля Windows 11 она едва заметна),
+                // а системному стилю отдаём ячейку без выделения — значок и текст
+                drawPrimitive(PE_PanelItemViewItem, vo, p, w);
+                QStyleOptionViewItem o = *vo;
+                o.state &= ~(State_Selected | State_MouseOver | State_HasFocus);
+                o.backgroundBrush = Qt::NoBrush;
+                QProxyStyle::drawControl(ce, &o, p, w);
+                return;
+            }
+        }
+        QProxyStyle::drawControl(ce, opt, p, w);
     }
 
     int pixelMetric(PixelMetric pm, const QStyleOption *opt, const QWidget *w) const override

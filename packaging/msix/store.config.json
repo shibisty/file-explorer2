@@ -1,0 +1,14 @@
+{
+  "_comment": "Fill identityName, publisher and publisherDisplayName from Partner Center: App management > App identity. Version: a.b.c.0 (the Store requires the last number to be 0).",
+  "identityName": "00000Publisher.Explorer2",
+  "publisher": "CN=00000000-0000-0000-0000-000000000000",
+  "publisherDisplayName": "Your publisher name",
+  "displayName": "Explorer 2",
+  "shortName": "Explorer 2",
+  "description": "File manager with panes, tabs and workspaces, fast search, archives, connections (FTP, SFTP, S3, clouds), a built-in browser, AI chat and an MCP server, and per-file version history.",
+  "version": "2.0.0.0",
+  "languages": ["en-us", "ru-ru"],
+  "minWindowsVersion": "10.0.17763.0",
+  "maxVersionTested": "10.0.26100.0",
+  "allowElevation": true
+}

@@ -2,6 +2,7 @@
 
 #include "i18n.h"
 
+#include "uiutil.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
@@ -577,7 +578,7 @@ FileUsage FileUsage::queryElevated(const QString &path, QString *error)
     QTemporaryDir tmp;
     const QString out = tmp.filePath(QStringLiteral("who-uses.json"));
     const QString params = QStringLiteral("--who-uses \"%1\" \"%2\"").arg(QDir::toNativeSeparators(path), QDir::toNativeSeparators(out));
-    const std::wstring exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
+    const std::wstring exe = launchCommandPath().toStdWString(); // из Store — через псевдоним (allowElevation)
     const std::wstring p = params.toStdWString();
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);

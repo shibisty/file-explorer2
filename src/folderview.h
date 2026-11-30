@@ -121,8 +121,10 @@ signals:
 
 protected:
     bool eventFilter(QObject *obj, QEvent *e) override;
+    void showEvent(QShowEvent *e) override;
 
 private:
+    void selectAllItems(); // все строки папки, а не только подгруженные
     void showWhoUses(const QString &path);
     QMenu *webServerMenu(QWidget *parent, const QString &folder, const QString &openPath = QString());
     void buildUi();

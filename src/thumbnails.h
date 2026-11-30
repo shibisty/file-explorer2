@@ -35,6 +35,11 @@ public:
     ThumbnailDelegate(ThumbnailCache *cache, QObject *parent)
         : QStyledItemDelegate(parent), m_cache(cache) {}
 
+    // Режим значков: подпись в две строки (перенос по словам, длинное слово — по буквам,
+    // что не влезло — многоточие в конце второй строки), как в Проводнике
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override;
+
 protected:
     void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override;
 
@@ -42,11 +47,4 @@ private:
     ThumbnailCache *m_cache;
 };
 
-// Модель файловой системы с подписями и размерами как в Проводнике.
-class FsModel : public QFileSystemModel
-{
-public:
-    using QFileSystemModel::QFileSystemModel;
-    QVariant data(const QModelIndex &index, int role) const override;
-    QVariant headerData(int section, Qt::Orientation orientation, int role) const override;
-};
+#include "fsmodel.h" // FsModel — своя модель папки (раньше была здесь)

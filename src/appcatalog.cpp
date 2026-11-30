@@ -747,7 +747,7 @@ QString categoryTitle(const QString &key)
 {
     for (const Category &c : categories()) {
         if (c.key == key)
-            return L(qPrintable(c.title));
+            return L(c.title.toUtf8().constData());
     }
     return L("Прочее");
 }

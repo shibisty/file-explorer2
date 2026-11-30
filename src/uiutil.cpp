@@ -125,6 +125,8 @@ static const QHash<ushort, QStringList> &themeNames()
 {
     static const QHash<ushort, QStringList> h = {
         {0xE710, {QStringLiteral("list-add")}},
+        {0xE76B, {QStringLiteral("go-previous"), QStringLiteral("arrow-left")}},
+        {0xE76C, {QStringLiteral("go-next"), QStringLiteral("arrow-right")}},
         {0xE99A, {QStringLiteral("im-user"), QStringLiteral("dialog-messages"), QStringLiteral("user-available"), QStringLiteral("help-about")}},
         {0xE81C, {QStringLiteral("document-open-recent"), QStringLiteral("appointment-new")}},
         {0xE8F4, {QStringLiteral("folder-new")}},
@@ -424,4 +426,31 @@ void applyTheme(const QString &theme)
         if (w->isWindow() && w->testAttribute(Qt::WA_WState_Created))
             applyNativeFrame(w);
     }
+}
+
+bool isPackagedApp()
+{
+#ifdef Q_OS_WIN
+    using Fn = LONG(WINAPI *)(UINT32 *, PWSTR);
+    static const Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentPackageFullName")));
+    if (!fn)
+        return false;
+    UINT32 len = 0;
+    const LONG rc = fn(&len, nullptr);
+    return rc != 15700L; // APPMODEL_ERROR_NO_PACKAGE
+#else
+    return false;
+#endif
+}
+
+QString launchCommandPath()
+{
+#ifdef Q_OS_WIN
+    if (isPackagedApp()) {
+        // Псевдоним из манифеста: %LOCALAPPDATA%\Microsoft\WindowsApps\explorer2.exe
+        const QString alias = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA")) + QStringLiteral("/Microsoft/WindowsApps/explorer2.exe");
+        return QDir::toNativeSeparators(alias);
+    }
+#endif
+    return QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
 }

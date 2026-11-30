@@ -36,4 +36,8 @@ QIcon shellStockIcon(int siid);
 void applyTheme(const QString &theme);
 QString baseStyleName();   // системный стиль под прокси-стилем размеров
 void refreshBackground();  // заново выровнять фон после смены стиля
+// Установлена из Microsoft Store (MSIX): папка программы только для чтения,
+// а запускать снаружи (MCP-клиенты, терминал) надо через псевдоним explorer2.exe
+bool isPackagedApp();
+QString launchCommandPath(); // путь, по которому другие программы могут запустить Проводник 2
 QString currentThemeSetting();

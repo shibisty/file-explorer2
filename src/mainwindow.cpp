@@ -5,6 +5,10 @@
 #include "workspacedock.h"
 #include "webserver.h"
 #include "launcherpage.h"
+#include "navtree.h"
+#include "history.h"
+#include "dirtreemodel.h"
+#include "gripsplitter.h"
 #include "uiscale.h"
 #include "aichatpage.h"
 #include "connections.h"
@@ -44,6 +48,8 @@
 #include <QScreen>
 #include <QSet>
 #include "appsettings.h"
+#include <QPointer>
+#include <QScrollArea>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -100,10 +106,8 @@ MainWindow::MainWindow(Detached, const QRect &wanted)
 void MainWindow::init()
 {
     allWindows().prepend(this);
-    static QFileIconProvider iconProvider;
-    m_dirModel = new QFileSystemModel(this);
-    m_dirModel->setIconProvider(&iconProvider);
-    m_dirModel->setRootPath(QString());
+    // Дерево папок: ленивое, с кэшем по дате изменения (DirCache)
+    m_dirModel = new DirTreeModel(this);
     // Миниатюры общие для всех окон: вкладки переезжают между окнами
     static ThumbnailCache *thumbs = new ThumbnailCache(qApp);
     m_thumbs = thumbs;
@@ -119,6 +123,8 @@ void MainWindow::init()
     buildUi();
     // Размеры из «Специальных возможностей» поменялись — плитки областей пересобрать
     connect(UiScale::notifier(), &UiScale::Notifier::changed, this, [this] { rebuildDock(); });
+    // История версий файлов: сообщения (ошибки копирования в облако и т. п.) — в строку состояния
+    connect(History::instance(), &History::message, this, [this](const QString &t) { statusBar()->showMessage(t, 8000); });
 
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
         for (QWidget *w = now; w; w = w->parentWidget()) {
@@ -494,9 +500,60 @@ void MainWindow::buildUi()
     withText(m_actSettings);
     addToolBar(Qt::TopToolBarArea, cmd);
 
-    // Левая панель навигации
+    // Левая панель навигации: быстрый доступ и дерево (высоты — ручкой между ними);
+    // кнопкой со стрелкой сворачивается в полоску значков, но не исчезает совсем
     m_mainSplitter = new QSplitter(Qt::Horizontal, this);
-    auto *left = new QSplitter(Qt::Vertical, m_mainSplitter);
+    m_navPanel = new QWidget(m_mainSplitter);
+    auto *navLay = new QHBoxLayout(m_navPanel);
+    navLay->setContentsMargins(0, 0, 0, 0);
+    navLay->setSpacing(0);
+    m_navFull = new QWidget(m_navPanel);
+    auto *fullLay = new QVBoxLayout(m_navFull);
+    fullLay->setContentsMargins(0, 0, 0, 0);
+    fullLay->setSpacing(0);
+    auto *navHead = new QHBoxLayout;
+    navHead->setContentsMargins(4, 2, 2, 0);
+    navHead->addStretch(1);
+    auto *collapseBtn = new QToolButton(m_navFull);
+    collapseBtn->setIcon(glyphIcon(0xE76B, QStyle::SP_ArrowLeft)); // ‹
+    collapseBtn->setToolTip(L("Свернуть панель до значков"));
+    collapseBtn->setAutoRaise(true);
+    collapseBtn->setFocusPolicy(Qt::NoFocus);
+    connect(collapseBtn, &QToolButton::clicked, this, [this] { setNavCollapsed(true); });
+    navHead->addWidget(collapseBtn);
+    fullLay->addLayout(navHead);
+    auto *left = new GripSplitter(Qt::Vertical, m_navFull);
+    left->setChildrenCollapsible(false);
+    left->setHandleWidth(7);
+    m_navSplit = left;
+    fullLay->addWidget(left, 1);
+    navLay->addWidget(m_navFull, 1);
+
+    m_navRail = new QWidget(m_navPanel);
+    auto *railLay = new QVBoxLayout(m_navRail);
+    railLay->setContentsMargins(2, 2, 2, 2);
+    railLay->setSpacing(2);
+    auto *expandBtn = new QToolButton(m_navRail);
+    expandBtn->setIcon(glyphIcon(0xE76C, QStyle::SP_ArrowRight)); // ›
+    expandBtn->setToolTip(L("Развернуть панель"));
+    expandBtn->setAutoRaise(true);
+    expandBtn->setFocusPolicy(Qt::NoFocus);
+    connect(expandBtn, &QToolButton::clicked, this, [this] { setNavCollapsed(false); });
+    railLay->addWidget(expandBtn, 0, Qt::AlignHCenter);
+    auto *railScroll = new QScrollArea(m_navRail);
+    railScroll->setFrameShape(QFrame::NoFrame);
+    railScroll->setWidgetResizable(true);
+    railScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    railScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_navRailItems = new QWidget(railScroll);
+    auto *itemsLay = new QVBoxLayout(m_navRailItems);
+    itemsLay->setContentsMargins(0, 0, 0, 0);
+    itemsLay->setSpacing(2);
+    railScroll->setWidget(m_navRailItems);
+    railLay->addWidget(railScroll, 1);
+    navLay->addWidget(m_navRail);
+    m_navRail->hide();
+
     m_quickAccess = new QTreeWidget(left);
     m_quickAccess->setHeaderHidden(true);
     m_quickAccess->setRootIsDecorated(false);
@@ -507,25 +564,11 @@ void MainWindow::buildUi()
     populateQuickAccess();
     connect(ConnectionStore::instance(), &ConnectionStore::changed, this, &MainWindow::populateQuickAccess);
     connect(m_quickAccess, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *it) {
-        const QString conn = it->data(0, Qt::UserRole + 1).toString();
-        if (conn == u"+") {
-            addConnection();
-            return;
-        }
-        if (!conn.isEmpty()) {
-            if (m_active) {
-                m_active->openConnection(conn);
-                m_active->focusView();
-            }
-            return;
-        }
-        const QVariant v = it->data(0, Qt::UserRole);
-        if (v.isValid())
-            navigateActive(v.toString());
+        openSidebarTarget(it->data(0, Qt::UserRole + 1).toString(), it->data(0, Qt::UserRole));
     });
     connect(m_quickAccess, &QWidget::customContextMenuRequested, this, &MainWindow::showSidebarMenu);
 
-    m_dirTree = new QTreeView(left);
+    m_dirTree = new NavTree(left);
     m_dirTree->setModel(m_dirModel);
     m_dirTree->setHeaderHidden(true);
     m_dirTree->setFrameShape(QFrame::NoFrame);
@@ -534,20 +577,34 @@ void MainWindow::buildUi()
     m_dirTree->setSortingEnabled(true);
     m_dirTree->sortByColumn(0, Qt::AscendingOrder);
     m_dirTree->setFocusPolicy(Qt::NoFocus); // фокус остаётся в активной вкладке
-    for (int c = 1; c < m_dirModel->columnCount(); ++c)
-        m_dirTree->hideColumn(c);
-    m_dirModel->setFilter(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Drives | QDir::Hidden | QDir::System);
+    // Раскрытые папки — под наблюдением, свёрнутые сверятся по дате при раскрытии
+    connect(m_dirTree, &QTreeView::expanded, m_dirModel, [this](const QModelIndex &i) { m_dirModel->setWatched(i, true); });
+    connect(m_dirTree, &QTreeView::collapsed, m_dirModel, [this](const QModelIndex &i) { m_dirModel->setWatched(i, false); });
     connect(m_dirTree, &QTreeView::clicked, this, [this](const QModelIndex &i) { navigateActive(m_dirModel->filePath(i)); });
     left->setStretchFactor(1, 1);
     left->setSizes({230, 500});
 
     // Рабочие области: у каждой свои панели и вкладки, на экране — одна
     m_stack = new QStackedWidget(m_mainSplitter);
-    m_mainSplitter->addWidget(left);
+    m_mainSplitter->addWidget(m_navPanel);
     m_mainSplitter->addWidget(m_stack);
     m_mainSplitter->setStretchFactor(0, 0);
     m_mainSplitter->setStretchFactor(1, 1);
     m_mainSplitter->setSizes({240, 1040});
+    m_mainSplitter->setCollapsible(0, false); // панель не пропадает: в крайнем случае — полоска значков
+    m_navPanel->setMinimumWidth(48);
+    // Сузили панель мышью почти до нуля — сворачиваем в значки
+    connect(m_mainSplitter, &QSplitter::splitterMoved, this, [this] {
+        if (!m_navCollapsed && m_mainSplitter->sizes().value(0) < 110) {
+            m_navWidth = 240;
+            setNavCollapsed(true);
+        }
+    });
+    connect(UiScale::notifier(), &UiScale::Notifier::changed, this, [this] {
+        rebuildNavRail();
+        if (m_navCollapsed)
+            setNavCollapsed(true);
+    });
 
     // Приборная панель: внизу слева (основная), внизу справа и справа сбоку —
     // туда пользователь сам раскладывает плитки областей
@@ -725,6 +782,92 @@ void MainWindow::populateQuickAccess()
     add->setIcon(0, glyphIcon(0xE710, QStyle::SP_FileDialogNewFolder));
     add->setData(0, Qt::UserRole + 1, QStringLiteral("+"));
     m_quickAccess->expandAll();
+    rebuildNavRail();
+}
+
+void MainWindow::openSidebarTarget(const QString &conn, const QVariant &path)
+{
+    if (conn == u"+") {
+        addConnection();
+        return;
+    }
+    if (!conn.isEmpty()) {
+        if (m_active) {
+            m_active->openConnection(conn);
+            m_active->focusView();
+        }
+        return;
+    }
+    if (path.isValid())
+        navigateActive(path.toString());
+}
+
+// Свёрнутая панель: те же места, что в быстром доступе, — крупными значками
+void MainWindow::rebuildNavRail()
+{
+    if (!m_navRailItems)
+        return;
+    auto *lay = static_cast<QVBoxLayout *>(m_navRailItems->layout());
+    while (QLayoutItem *li = lay->takeAt(0)) {
+        delete li->widget();
+        delete li;
+    }
+    const int side = UiScale::current().tileSize;
+    const int icon = qMax(20, side * 3 / 5);
+    for (int g = 0; g < m_quickAccess->topLevelItemCount(); ++g) {
+        QTreeWidgetItem *group = m_quickAccess->topLevelItem(g);
+        if (g > 0) {
+            auto *sep = new QFrame(m_navRailItems);
+            sep->setFrameShape(QFrame::HLine);
+            sep->setFrameShadow(QFrame::Plain);
+            sep->setEnabled(false);
+            lay->addWidget(sep);
+        }
+        QList<QTreeWidgetItem *> items;
+        if (group->data(0, Qt::UserRole).isValid())
+            items << group; // «Этот компьютер» — тоже место
+        for (int i = 0; i < group->childCount(); ++i)
+            items << group->child(i);
+        for (QTreeWidgetItem *it : std::as_const(items)) {
+            auto *b = new QToolButton(m_navRailItems);
+            b->setIcon(it->icon(0));
+            b->setIconSize(QSize(icon, icon));
+            b->setFixedSize(side, side);
+            b->setAutoRaise(true);
+            b->setFocusPolicy(Qt::NoFocus);
+            const QString tip = it->toolTip(0);
+            b->setToolTip(tip.isEmpty() || tip == it->text(0) ? it->text(0) : it->text(0) + u'\n' + tip);
+            const QString conn = it->data(0, Qt::UserRole + 1).toString();
+            const QVariant path = it->data(0, Qt::UserRole);
+            connect(b, &QToolButton::clicked, this, [this, conn, path] { openSidebarTarget(conn, path); });
+            lay->addWidget(b, 0, Qt::AlignHCenter);
+        }
+    }
+    lay->addStretch(1);
+}
+
+void MainWindow::setNavCollapsed(bool collapsed)
+{
+    const int railW = UiScale::current().tileSize + 12;
+    QList<int> sizes = m_mainSplitter->sizes();
+    const int total = sizes.value(0) + sizes.value(1);
+    if (collapsed) {
+        if (!m_navCollapsed && sizes.value(0) >= 110)
+            m_navWidth = sizes.value(0);
+        m_navFull->hide();
+        m_navRail->show();
+        m_navPanel->setMinimumWidth(railW);
+        m_navPanel->setMaximumWidth(railW);
+        m_mainSplitter->setSizes({railW, qMax(100, total - railW)});
+    } else {
+        m_navRail->hide();
+        m_navFull->show();
+        m_navPanel->setMinimumWidth(48);
+        m_navPanel->setMaximumWidth(QWIDGETSIZE_MAX);
+        const int w = qMax(160, m_navWidth);
+        m_mainSplitter->setSizes({w, qMax(100, total - w)});
+    }
+    m_navCollapsed = collapsed;
 }
 
 void MainWindow::addConnection()
@@ -956,6 +1099,12 @@ void MainWindow::restoreSession(const QString &startPath)
     AppSettings s;
     restoreGeometry(s.value(QStringLiteral("geometry")).toByteArray());
     m_mainSplitter->restoreState(s.value(QStringLiteral("navSplitter")).toByteArray());
+    m_navSplit->restoreState(s.value(QStringLiteral("nav/split")).toByteArray());
+    m_navWidth = s.value(QStringLiteral("nav/width"), 260).toInt();
+    if (s.value(QStringLiteral("nav/collapsed"), false).toBool())
+        setNavCollapsed(true);
+    else if (m_mainSplitter->sizes().value(0) < 110)
+        setNavCollapsed(false); // сохранённая ширина от свёрнутой панели — вернуть обычную
     m_detailsHeader = s.value(QStringLiteral("detailsHeader")).toByteArray();
     m_resultsHeader = s.value(QStringLiteral("resultsHeader")).toByteArray();
     m_actSearchArchives->setChecked(s.value(QStringLiteral("searchArchives"), true).toBool());
@@ -1148,6 +1297,11 @@ void MainWindow::saveSession()
     AppSettings s;
     s.setValue(QStringLiteral("geometry"), saveGeometry());
     s.setValue(QStringLiteral("navSplitter"), m_mainSplitter->saveState());
+    s.setValue(QStringLiteral("nav/split"), m_navSplit->saveState());
+    s.setValue(QStringLiteral("nav/collapsed"), m_navCollapsed);
+    if (!m_navCollapsed)
+        m_navWidth = m_mainSplitter->sizes().value(0);
+    s.setValue(QStringLiteral("nav/width"), m_navWidth);
     if (m_active) {
         s.setValue(QStringLiteral("detailsHeader"), m_active->saveHeaderState());
         s.setValue(QStringLiteral("resultsHeader"), m_active->resultsHeaderState());
@@ -1828,13 +1982,16 @@ void MainWindow::syncTreeTo(const QString &path)
         m_dirTree->clearSelection();
         return;
     }
-    const QModelIndex idx = m_dirModel->index(path);
-    if (!idx.isValid())
-        return;
-    for (QModelIndex p = idx.parent(); p.isValid(); p = p.parent())
-        m_dirTree->expand(p);
-    m_dirTree->setCurrentIndex(idx);
-    m_dirTree->scrollTo(idx);
+    // Ветки до папки читаются по мере надобности (из кэша — сразу)
+    QPointer<QTreeView> tree(m_dirTree);
+    m_dirModel->reveal(path, [tree](const QModelIndex &idx) {
+        if (!tree || !idx.isValid())
+            return;
+        for (QModelIndex p = idx.parent(); p.isValid(); p = p.parent())
+            tree->expand(p);
+        tree->setCurrentIndex(idx);
+        tree->scrollTo(idx);
+    });
 }
 
 void MainWindow::navigateActive(const QString &path)

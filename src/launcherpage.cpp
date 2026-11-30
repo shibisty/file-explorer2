@@ -389,7 +389,7 @@ void AppsPage::rebuild()
         }, content);
         auto *sl = new QVBoxLayout(sec);
         sl->setContentsMargins(6, 0, 6, 6);
-        sl->addWidget(sectionHeader(glyphIcon(c.glyph, QStyle::SP_DirIcon), L(qPrintable(c.title)), int(list.size()), sec));
+        sl->addWidget(sectionHeader(glyphIcon(c.glyph, QStyle::SP_DirIcon), L(c.title.toUtf8().constData()), int(list.size()), sec));
         auto *grid = new QWidget(sec);
         auto *flow = new FlowLayout(grid, 4);
         for (const AppEntry *a : std::as_const(list)) {
@@ -444,7 +444,7 @@ void AppsPage::showMenu(const AppEntry &app, const QPoint &globalPos)
     QMenu *cat = menu.addMenu(L("Группа"));
     const QString cur = categoryOf(app);
     for (const AppCatalog::Category &c : AppCatalog::categories()) {
-        QAction *a = cat->addAction(glyphIcon(c.glyph, QStyle::SP_DirIcon), L(qPrintable(c.title)), this, [this, app, key = c.key] {
+        QAction *a = cat->addAction(glyphIcon(c.glyph, QStyle::SP_DirIcon), L(c.title.toUtf8().constData()), this, [this, app, key = c.key] {
             AppCatalog::setCategoryOverride(app.id, key == app.category ? QString() : key);
             rebuild();
         });

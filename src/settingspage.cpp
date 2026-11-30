@@ -1,5 +1,6 @@
 #include "settingspage.h"
 #include "aisettings.h"
+#include "historydialog.h"
 #include "accessibilitysettings.h"
 
 #include "archive.h"
@@ -106,6 +107,10 @@ SettingsPage::SettingsPage(QWidget *parent)
     // ---- браузер
     section(L("Браузер"));
     lay->addWidget(new BrowserSettings(page));
+
+    // ---- история версий файлов
+    section(L("История версий"));
+    lay->addWidget(new HistorySettings(page));
 
     // ---- ИИ и MCP
     section(L("ИИ"));

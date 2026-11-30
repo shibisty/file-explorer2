@@ -2,6 +2,7 @@
 
 #include "i18n.h"
 
+#include "uiutil.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -309,7 +310,7 @@ bool PtyProcess::start(const QString &program, const QStringList &args, const QS
     std::wstring params;
     for (const QString &a : std::as_const(helperArgs))
         params += quoteArg(a.toStdWString()) + L" ";
-    const std::wstring exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
+    const std::wstring exe = launchCommandPath().toStdWString(); // из Store — через псевдоним (allowElevation)
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;

@@ -13,6 +13,7 @@ class QStackedWidget;
 class QAction;
 class QActionGroup;
 class QFileSystemModel;
+class DirTreeModel;
 class QLabel;
 class QProgressBar;
 class QSplitter;
@@ -67,6 +68,9 @@ private:
     void populateQuickAccess();
     void addConnection();
     void showSidebarMenu(const QPoint &pos);
+    void openSidebarTarget(const QString &conn, const QVariant &path); // щелчок по месту в панели
+    void setNavCollapsed(bool collapsed);  // панель навигации ↔ узкая полоска значков
+    void rebuildNavRail();
     void openSettings();
     void openApps();
     void openGames();
@@ -119,13 +123,20 @@ private:
     void pushSearchOptions();
 
     // Общие ресурсы
-    QFileSystemModel *m_dirModel = nullptr;
+    DirTreeModel *m_dirModel = nullptr;
     ThumbnailCache *m_thumbs = nullptr;
 
     // Виджеты
     QTreeWidget *m_quickAccess = nullptr;
     QTreeView *m_dirTree = nullptr;
     QSplitter *m_mainSplitter = nullptr;
+    QWidget *m_navPanel = nullptr;     // левая панель целиком
+    QWidget *m_navFull = nullptr;      // развёрнута: быстрый доступ + дерево
+    QSplitter *m_navSplit = nullptr;   // высоты быстрого доступа и дерева
+    QWidget *m_navRail = nullptr;      // свёрнута: только значки
+    QWidget *m_navRailItems = nullptr;
+    bool m_navCollapsed = false;
+    int m_navWidth = 260;
     QStackedWidget *m_stack = nullptr;
     DockZone *m_dockMain = nullptr;   // снизу слева
     DockZone *m_dockCorner = nullptr; // снизу справа
