@@ -129,6 +129,7 @@ static const QHash<ushort, QStringList> &themeNames()
         {0xE76C, {QStringLiteral("go-next"), QStringLiteral("arrow-right")}},
         {0xE99A, {QStringLiteral("im-user"), QStringLiteral("dialog-messages"), QStringLiteral("user-available"), QStringLiteral("help-about")}},
         {0xE81C, {QStringLiteral("document-open-recent"), QStringLiteral("appointment-new")}},
+        {0xE8AB, {QStringLiteral("vcs-branch"), QStringLiteral("git"), QStringLiteral("view-refresh")}},
         {0xE8F4, {QStringLiteral("folder-new")}},
         {0xE713, {QStringLiteral("configure"), QStringLiteral("preferences-system"), QStringLiteral("document-properties")}},
         {0xE774, {QStringLiteral("internet-web-browser"), QStringLiteral("applications-internet"), QStringLiteral("web-browser")}},

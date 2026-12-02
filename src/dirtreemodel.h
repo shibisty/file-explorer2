@@ -53,6 +53,8 @@ private:
     Node *nodeOf(const QModelIndex &index) const;
     QModelIndex indexOf(Node *n) const;
     Node *findPath(const QString &path) const;
+    mutable QHash<QString, bool> m_isRepo;   // папка — корень git-репозитория
+    mutable QHash<int, QIcon> m_gitIcons;   // цветные папки по состоянию
     void apply(Node *n, const DirCache::Listing &l);
     void deleteNode(Node *n);
     void onUpdated(const QString &path, const DirCache::Listing &l);

@@ -62,6 +62,8 @@ set(SOURCES
     src/fastcdc.h
     src/history.cpp src/history.h
     src/historydialog.cpp src/historydialog.h
+    src/git.cpp src/git.h
+    src/gitdialog.cpp src/gitdialog.h
     src/dirtreemodel.cpp src/dirtreemodel.h
     src/gripsplitter.h
     src/accessibilitysettings.cpp src/accessibilitysettings.h

@@ -1,6 +1,7 @@
 #include "fsmodel.h"
 
 #include "addressbar.h"
+#include "git.h"
 #include "i18n.h"
 #include "searchmodel.h" // formatSizeKB
 #include "naturalsort.h"
@@ -227,6 +228,18 @@ FsModel::FsModel(QObject *parent)
         if (cacheKey(p) == cacheKey(m_path))
             m_rescan->start();
     });
+    // git: цвет папок-репозиториев приходит из фона; на экране — обновлять раз в ~20 с
+    connect(Git::StatusCache::instance(), &Git::StatusCache::changed, this, &FsModel::onGitChanged);
+    m_gitTimer = new QTimer(this);
+    m_gitTimer->setInterval(20000);
+    connect(m_gitTimer, &QTimer::timeout, this, [this] {
+        if (!m_active || !Git::available())
+            return;
+        for (int i = 0; i < m_shown && i < m_entries.size(); ++i)
+            if (m_entries.at(i).flags & GitRepo)
+                Git::StatusCache::instance()->get(pathOf(m_entries.at(i)));
+    });
+    m_gitTimer->start();
 }
 
 FsModel::~FsModel() = default;
@@ -332,6 +345,8 @@ void FsModel::startScan(bool delayed)
                 e.size = dir ? 0 : fi.size();
                 e.mtime = fi.lastModified().toMSecsSinceEpoch();
                 e.flags = (dir ? Dir : 0) | (fi.isSymLink() ? Link : 0) | (fi.isHidden() ? Hidden : 0);
+                if (dir && Git::isRepoRoot(fi.filePath()))
+                    e.flags |= GitRepo; // .git внутри — цвет папки покажет состояние репозитория
 #ifdef Q_OS_WIN
                 if (fi.isSymLink() || e.name.endsWith(QLatin1String(".lnk"), Qt::CaseInsensitive))
                     e.flags |= Special;
@@ -420,7 +435,10 @@ void FsModel::applyDiff(QVector<Entry> fresh)
         have.insert(e.name, i);
         const Entry &n = fresh.at(freshIndex.value(e.name));
         if (n.size != e.size || n.mtime != e.mtime || n.flags != e.flags) {
+            const bool iconChanged = (n.flags ^ e.flags) & GitRepo;
             e = n;
+            if (iconChanged && i < m_shown) // git init / удалили .git — значок (роль, не текст)
+                emit dataChanged(index(i, 0), index(i, 0), {Qt::DecorationRole, Qt::ToolTipRole});
             // колонка имени не трогается: иначе сбросилось бы открытое переименование
             if (i < m_shown)
                 emit dataChanged(index(i, 1), index(i, 3));
@@ -600,14 +618,36 @@ QIcon FsModel::iconFor(const Entry &e) const
                                         QStringLiteral("msc"), QStringLiteral("cpl"), QStringLiteral("website")};
         key = (sfx.isEmpty() || own.contains(sfx) || (e.flags & Link)) ? path : QStringLiteral("*.") + sfx;
     }
+    int gitState = -1;
+    if ((e.flags & GitRepo) && Git::available()) {
+        gitState = Git::StatusCache::instance()->get(path).state();
+        key += QStringLiteral("#git%1").arg(gitState);
+    }
     auto it = m_iconCache.constFind(key);
     if (it != m_iconCache.constEnd())
         return *it;
     if (m_iconCache.size() > 6000)
         m_iconCache.clear();
-    const QIcon ic = m_drives ? m_icons->icon(QFileInfo(path)) : m_icons->icon(QFileInfo(path));
+    QIcon ic = m_icons->icon(QFileInfo(path));
+    if (gitState >= 0)
+        ic = Git::decorateIcon(ic, gitState);
     m_iconCache.insert(key, ic);
     return ic;
+}
+
+void FsModel::onGitChanged(const QString &repo)
+{
+    const QString dir = QFileInfo(repo).absolutePath();
+    if (QDir::cleanPath(dir).compare(QDir::cleanPath(m_path), Qt::CaseInsensitive) != 0)
+        return;
+    const QString name = QFileInfo(repo).fileName();
+    for (int i = 0; i < m_entries.size(); ++i) {
+        if (m_entries.at(i).name.compare(name, Qt::CaseInsensitive) == 0) {
+            if (i < m_shown)
+                emit dataChanged(index(i, 0), index(i, 0), {Qt::DecorationRole, Qt::ToolTipRole});
+            break;
+        }
+    }
 }
 
 QString FsModel::typeFor(const Entry &e) const
@@ -650,6 +690,10 @@ QVariant FsModel::data(const QModelIndex &index, int role) const
         return col == 0 ? QVariant(e.name) : QVariant();
     case Qt::DecorationRole:
         return col == 0 ? QVariant(iconFor(e)) : QVariant();
+    case Qt::ToolTipRole:
+        if ((e.flags & GitRepo) && Git::available())
+            return Git::StatusCache::instance()->get(pathOf(e), false).summary();
+        break;
     case Qt::TextAlignmentRole:
         return col == 1 ? QVariant(int(Qt::AlignRight | Qt::AlignVCenter)) : QVariant();
     case FilePathRole:

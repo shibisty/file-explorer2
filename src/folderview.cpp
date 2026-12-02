@@ -1,3 +1,5 @@
+#include "git.h"
+#include "gitdialog.h"
 #include "folderview.h"
 
 #include "addressbar.h"
@@ -1370,6 +1372,37 @@ void FolderView::showContextMenu(const QPoint &pos)
     bool localOnly = !m_loc.isVirtual();
     for (const QString &p : paths)
         localOnly = localOnly && !isVirtualItem(p);
+
+    // Подменю «Git» для репозиториев: что не закоммичено, история (и история файла)
+    const auto addGitMenu = [&](const QString &target, bool isRepoFolder) {
+        if (m_loc.isVirtual() || target.isEmpty())
+            return;
+        const QString repo = isRepoFolder ? target : Git::repoRootOf(target);
+        if (repo.isEmpty())
+            return;
+        auto *gm = new QMenu(QStringLiteral("Git"), &menu);
+        gm->setIcon(glyphIcon(0xE8AB, QStyle::SP_DirLinkIcon));
+        const auto openDlg = [this](const QString &r, const QString &file, bool history) {
+            GitDialog *d = GitDialog::open(this, r, file);
+            if (!d)
+                return;
+            if (history)
+                d->showHistoryTab();
+            connect(d, &GitDialog::openPathRequested, this, [this](const QString &p) { navigate(p); });
+        };
+        gm->addAction(L("Просмотр git (изменения)…"), this, [openDlg, repo] { openDlg(repo, QString(), false); });
+        gm->addAction(L("История коммитов…"), this, [openDlg, repo] { openDlg(repo, QString(), true); });
+        if (!isRepoFolder && QDir::cleanPath(target) != QDir::cleanPath(repo))
+            gm->addAction(QFileInfo(target).isDir() ? L("История этой папки в git…") : L("История этого файла в git…"), this,
+                          [openDlg, repo, target] { openDlg(repo, target, true); });
+        gm->addSeparator();
+        const Git::Status st = Git::StatusCache::instance()->get(repo);
+        QAction *info = gm->addAction(Git::available() ? st.summary() : L("git не найден — установите Git for Windows"));
+        info->setEnabled(false);
+        gm->addAction(L("Обновить состояние"), this, [repo] { Git::StatusCache::instance()->refresh(repo); });
+        gm->addAction(L("Копировать путь к репозиторию"), this, [repo] { QApplication::clipboard()->setText(QDir::toNativeSeparators(repo)); });
+        nm.add(Last, gm);
+    };
     const bool shiftHeld = QGuiApplication::keyboardModifiers() & Qt::ShiftModifier;
 
     // Меню оболочки Windows (с пунктами 7-Zip и других программ)
@@ -1598,6 +1631,8 @@ void FolderView::showContextMenu(const QPoint &pos)
                 })->setIcon(glyphIcon(0xE81C, QStyle::SP_FileDialogContentsView));
             }
         }
+        if (single && localOnly)
+            addGitMenu(paths.first(), dir && Git::isRepoRoot(paths.first()));
         if (single && localOnly) {
             QAction *who = act(Last, dir ? L("Кто использует папку?") : L("Кто использует файл?"), [this, p = paths.first()] { showWhoUses(p); });
             who->setIcon(glyphIcon(0xE72E, QStyle::SP_MessageBoxQuestion));
@@ -1713,6 +1748,8 @@ void FolderView::showContextMenu(const QPoint &pos)
                     L("Открыть в файловом менеджере"),
 #endif
                     [this] { FileOps::openPath(m_currentPath); });
+            if (!m_loc.isVirtual() && !m_currentPath.isEmpty())
+                addGitMenu(m_currentPath, Git::isRepoRoot(m_currentPath));
             if (!m_loc.isVirtual() && !m_currentPath.isEmpty()) {
                 act(Last, L("Спросить ИИ об этой папке"), [this] { emit askAiRequested({m_currentPath}); })
                     ->setIcon(glyphIcon(0xE99A, QStyle::SP_MessageBoxQuestion));

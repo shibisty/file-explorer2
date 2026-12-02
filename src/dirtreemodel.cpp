@@ -1,3 +1,4 @@
+#include "git.h"
 #include "dirtreemodel.h"
 
 #include "addressbar.h"
@@ -15,6 +16,12 @@ DirTreeModel::DirTreeModel(QObject *parent)
 {
     QFileIconProvider icons;
     m_folderIcon = icons.icon(QFileIconProvider::Folder);
+    connect(Git::StatusCache::instance(), &Git::StatusCache::changed, this, [this](const QString &repo) {
+        if (Node *n = findPath(repo)) {
+            const QModelIndex i = indexOf(n);
+            emit dataChanged(i, i, {Qt::DecorationRole, Qt::ToolTipRole});
+        }
+    });
     m_root->fetched = true;
     // Корни: диски (Windows) или «/»
 #ifdef Q_OS_WIN
@@ -279,10 +286,24 @@ QVariant DirTreeModel::data(const QModelIndex &index, int role) const
     case Qt::DisplayRole:
         return n->name;
     case Qt::ToolTipRole:
+        if (m_isRepo.value(n->path) && Git::available())
+            return QDir::toNativeSeparators(n->path) + u'\n' + Git::StatusCache::instance()->get(n->path, false).summary();
         return QDir::toNativeSeparators(n->path);
     case Qt::DecorationRole: {
-        if (!n->drive && !(n->flags & DirCache::Special))
+        if (!n->drive && !(n->flags & DirCache::Special)) {
+            // git-репозиторий — цветная папка (как в списке)
+            auto r = m_isRepo.constFind(n->path);
+            if (r == m_isRepo.constEnd())
+                r = m_isRepo.insert(n->path, Git::isRepoRoot(n->path));
+            if (*r && Git::available()) {
+                const int st = Git::StatusCache::instance()->get(n->path).state();
+                auto gi = m_gitIcons.constFind(st);
+                if (gi == m_gitIcons.constEnd())
+                    gi = m_gitIcons.insert(st, Git::decorateIcon(m_folderIcon, st));
+                return *gi;
+            }
             return m_folderIcon;
+        }
         auto it = m_icons.constFind(n->path);
         if (it != m_icons.constEnd())
             return *it;

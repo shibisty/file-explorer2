@@ -66,9 +66,9 @@ public:
         QString name;
         qint64 size = 0;
         qint64 mtime = 0; // мс
-        quint8 flags = 0; // Dir, Link, Hidden, Special
+        quint8 flags = 0; // Dir, Link, Hidden, Special, GitRepo
     };
-    enum EntryFlag : quint8 { Dir = 1, Link = 2, Hidden = 4, Special = 8 };
+    enum EntryFlag : quint8 { Dir = 1, Link = 2, Hidden = 4, Special = 8, GitRepo = 16 };
 
 signals:
     void directoryLoaded(const QString &path);
@@ -82,6 +82,7 @@ private:
     QString pathOf(const Entry &e) const;
     QIcon iconFor(const Entry &e) const;
     QString typeFor(const Entry &e) const;
+    void onGitChanged(const QString &repo);
     void loadDrives();
 
     QString m_path;
@@ -97,6 +98,7 @@ private:
     QFileIconProvider *m_icons = nullptr;
     QFileSystemWatcher *m_watcher;
     QTimer *m_rescan;
+    QTimer *m_gitTimer = nullptr;
     mutable QHash<QString, QIcon> m_iconCache;
     mutable QHash<QString, QString> m_typeCache;
 };

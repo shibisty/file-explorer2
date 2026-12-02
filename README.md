@@ -370,6 +370,28 @@ is still being written is retried a few seconds later, so a version never mixes 
 - The history is recorded while Explorer 2 is running. Changes made while it is closed become one version at
   the next start.
 
+## Git repositories
+
+A folder that contains `.git` (a regular repository, a worktree or a submodule) is recognised without opening it. Its folder icon, in the file list and in the navigation tree, is tinted by the state of the repository:
+
+| Colour | Meaning |
+|---|---|
+| green | everything is committed |
+| orange | there are uncommitted changes (modified, staged or new files) |
+| red | merge conflicts |
+| blue | committed, but there are commits not pushed to the upstream branch |
+| grey dot | the state is still being checked |
+
+The tooltip shows the branch and the counts (`git: main · changes: 3 · ↑2`). The state is read in the background with `git status --porcelain=v2` (at most three git processes at a time, with no console windows and no optional locks, so it doesn't get in the way of an IDE), is cached, and is refreshed about every 20 seconds while the folder is on screen.
+
+Right-click such a folder (or a file or the empty area inside a repository) → **Git**:
+
+- **View git (changes)** — what is not committed: conflicts, staged, modified and new files, each with its colour diff. Double-click opens the file.
+- **Commit history** — the log, 200 commits at a time (more loads when you scroll to the end), filtered by branch (current, all, or any local/remote branch) and by text in the commit messages. Selecting a commit shows its message, author, date, parents and changed files; selecting a file shows what changed in it. A file at that commit can be opened or saved next to the original as `name (abcd1234).ext`.
+- **Git history of this file/folder** — the same log limited to that path (`--follow`, so renames are tracked).
+
+Needs `git` on PATH or Git for Windows in its usual place (`Program Files\Git`, `%LOCALAPPDATA%\Programs\Git`, scoop). Without git the folders look normal and the menu says that git is missing.
+
 ## Large folders
 
 The file list uses its own folder model instead of `QFileSystemModel`.
@@ -749,6 +771,7 @@ Icons and windows come from the operating system wherever possible:
 | `src/navtree.*` | folder tree with shifting indent and depth tint |
 | `build-store.ps1`, `packaging/msix/*` | Microsoft Store package: manifest template, store.config.json, tile assets |
 | `src/fastcdc.h`, `src/history.*`, `src/historydialog.*` | file version history: FastCDC chunking, packs, budget, restore/compare, copies to other places |
+| `src/git.*`, `src/gitdialog.*` | local git repositories: background status cache, tinted folder icons, changes and commit history viewer |
 | `src/fsmodel.*`, `src/naturalsort.h` | folder model for the file list: background reading, paging, listing cache |
 | `src/dirtreemodel.*`, `src/dircache.*` | lazy folder-tree model and the subfolder cache keyed by modification date |
 | `src/uiscale.*`, `src/accessibilitysettings.*` | interface sizes (proxy style) and the Accessibility settings section |
