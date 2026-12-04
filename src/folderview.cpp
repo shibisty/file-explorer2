@@ -1997,6 +1997,21 @@ bool FolderView::eventFilter(QObject *obj, QEvent *e)
         selectAllItems();
         return true;
     }
+    // Del / Shift+Del прямо в списке: не зависим от того, какую вкладку окно считает активной
+    // и не перехватил ли клавишу кто-то ещё (на Windows сочетание окна могло не срабатывать)
+    if (qobject_cast<QAbstractItemView *>(obj) && (e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress)) {
+        auto *ke = static_cast<QKeyEvent *>(e);
+        const Qt::KeyboardModifiers mods = ke->modifiers() & ~Qt::KeypadModifier;
+        if (ke->key() == Qt::Key_Delete && (mods == Qt::NoModifier || mods == Qt::ShiftModifier)) {
+            if (e->type() == QEvent::ShortcutOverride) {
+                e->accept(); // клавиша придёт сюда, а не в сочетание окна
+                return true;
+            }
+            if (!ke->isAutoRepeat() && !selectedPaths().isEmpty())
+                deleteSelected(mods == Qt::ShiftModifier);
+            return true;
+        }
+    }
     if (qobject_cast<QAbstractItemView *>(obj) && e->type() == QEvent::KeyPress) {
         auto *ke = static_cast<QKeyEvent *>(e);
         if (ke->key() == Qt::Key_Backspace) { // во время переименования фокус у редактора
